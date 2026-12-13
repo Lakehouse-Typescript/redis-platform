@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  RespDecoder,
+  RespProtocolError,
+  RespUnexpectedEofError,
+  array,
+  attribute,
+  bigNumber,
+  boolean,
+  bulkError,
+  bulkString,
+  decodeRespValue,
+  decodeRespValues,
+  double,
+  encodeCommand,
+  encodeRespValue,
+  integer,
+  map,
+  nullArray,
+  nullBulkString,
+  nullValue,
+  push,
+  set,
+  simpleError,
+  simpleString,
+  streamedBulkString,
+  verbatimString,
+} from '../dist/index.js';
+
+test('RESP2 values preserve binary payloads and legacy null forms', () => {
+  const values = [
+    simpleString('OK'),
+    simpleError('ERR wrong type'),
+    integer(-(1n << 63n)),
+    bulkString(Buffer.from([0x00, 0x0d, 0x0a, 0xff])),
+    nullBulkString(),
+    array([bulkString('key'), bulkString('value')]),
+    nullArray(),
+  ];
+
+  for (const value of values) {
+    const encoded = encodeRespValue(value, { protocolVersion: 2 });
+    assert.deepStrictEqual(decodeRespValue(encoded, { protocolVersion: 2 }), value);
+  }
+});
+
+test('RESP3 data types encode and decode recursively', () => {
+  const values = [
+    nullValue(),
+    boolean(false),
+    double(Number.POSITIVE_INFINITY),
+    double(Number.NEGATIVE_INFINITY),
+    double(Number.NaN),
+    double(-0),
+    bigNumber('1234567890123456789012345678901234567890'),
+    bulkError(Buffer.from('ERR\r\nmessage')),
+    verbatimString('txt', Buffer.from('binary\0text')),
+    map([[simpleString('answer'), integer(42n)], [bulkString('dup'), bulkString('first')], [bulkString('dup'), bulkString('second')]]),
+    attribute([[simpleString('ttl'), integer(5n)]], array([simpleString('payload')])),
+    set([bulkString('a'), bulkString('b')]),
+    push([bulkString('message'), bulkString('channel'), bulkString('payload')]),
+    streamedBulkString([Buffer.from('hello '), Buffer.from('world')]),
+    array([integer(1n), integer(2n)], true),
+    map([[simpleString('a'), integer(1n)], [simpleString('b'), integer(2n)]], true),
+    set([integer(3n), integer(4n)], true),
+  ];
+
+  for (const value of values) {
+    assert.deepStrictEqual(decodeRespValue(encodeRespValue(value)), value);
+  }
+});
+
+test('RESP pushes are top-level values, with attributes allowed around them', () => {
+  const value = push([bulkString('notice')]);
+  const attributed = attribute([[simpleString('source'), simpleString('server')]], value);
+  assert.deepStrictEqual(decodeRespValue(encodeRespValue(attributed)), attributed);
+  assert.throws(() => encodeRespValue(array([value])), RespProtocolError);
+  assert.throws(() => decodeRespValue(Buffer.from('*1\r\n>1\r\n$6\r\nnotice\r\n')), RespProtocolError);
+});
+
+test('incremental decoder accepts every byte boundary and multiple frames', () => {
+  const first = attribute([[simpleString('source'), simpleString('server')]], map([
+    [bulkString('bytes'), bulkString(Buffer.from([0, 1, 2, 255]))],
+  ]));
+  const second = push([simpleString('invalidate'), array([bulkString('key')])]);
+  const wire = Buffer.concat([encodeRespValue(first), encodeRespValue(second), encodeRespValue(integer(9n))]);
+  const decoder = new RespDecoder();
+  const values = [];
+
+  for (const byte of wire) {
+    values.push(...decoder.push(Buffer.from([byte])));
+  }
+  decoder.finish();
+
+  assert.deepStrictEqual(values, [first, second, integer(9n)]);
+});
+
+test('decoder accepts tiny transport chunks without requiring a large input buffer', () => {
+  const bulk = bulkString(Buffer.alloc(300, 0xa5));
+  const streamed = streamedBulkString([Buffer.alloc(70, 0x61), Buffer.alloc(80, 0x62)]);
+  const wire = Buffer.concat([encodeRespValue(bulk), encodeRespValue(streamed)]);
+  const decoder = new RespDecoder({
+    maxBulkStringBytes: 512,
+    maxLineBytes: 64,
+    maxBufferedBytes: 2,
+    maxFrameBytes: 1024,
+  });
+
+  const values = decoder.push(wire);
+  decoder.finish();
+  assert.deepStrictEqual(values, [bulk, streamed]);
+});
+
+test('decoder handles several complete frames in one chunk', () => {
+  const wire = Buffer.concat([
+    encodeRespValue(simpleString('one')),
+    encodeRespValue(simpleString('two')),
+    encodeRespValue(array([])),
+  ]);
+  assert.deepStrictEqual(decodeRespValues(wire), [simpleString('one'), simpleString('two'), array([])]);
+});
+
+test('streamed aggregate forms require an even number of map values', () => {
+  assert.deepStrictEqual(decodeRespValue(Buffer.from('*?\r\n:1\r\n:2\r\n.\r\n')), array([integer(1n), integer(2n)], true));
+  assert.throws(() => decodeRespValue(Buffer.from('%?\r\n+key\r\n.\r\n')), RespProtocolError);
+  assert.throws(() => decodeRespValue(Buffer.from('~?\r\n+item\r\n.\r\n'), { protocolVersion: 2 }), RespProtocolError);
+});
+
+test('decoder rejects invalid framing and out-of-range scalars', () => {
+  const invalidFrames = [
+    Buffer.from('+line\n'),
+    Buffer.from('$2\r\nabX\r\n'),
+    Buffer.from(':9223372036854775808\r\n'),
+    Buffer.from(':\u00b1\r\n', 'utf8'),
+    Buffer.from(',not-a-number\r\n'),
+    Buffer.from(',.5\r\n'),
+    Buffer.from(',1.\r\n'),
+    Buffer.from('_payload\r\n'),
+    Buffer.from('#yes\r\n'),
+    Buffer.from('=3\r\ntxt\r\n'),
+    Buffer.from('.\r\n'),
+  ];
+
+  for (const frame of invalidFrames) {
+    assert.throws(() => decodeRespValue(frame), RespProtocolError);
+  }
+});
+
+test('decoder reports truncated values at end of input', () => {
+  assert.throws(() => decodeRespValue(Buffer.from('$5\r\nabc')), RespUnexpectedEofError);
+  assert.throws(() => decodeRespValue(Buffer.from('*2\r\n+one\r\n')), RespUnexpectedEofError);
+});
+
+test('decoder enforces configured byte, element, and nesting limits', () => {
+  const options = {
+    maxBulkStringBytes: 4,
+    maxLineBytes: 16,
+    maxAggregateElements: 2,
+    maxTotalAggregateElements: 4,
+    maxDepth: 2,
+    maxFrameBytes: 128,
+    maxBufferedBytes: 32,
+  };
+  assert.throws(() => decodeRespValue(Buffer.from('$5\r\nabcde\r\n'), options), RespProtocolError);
+  assert.throws(() => decodeRespValue(Buffer.from('*3\r\n:1\r\n:2\r\n:3\r\n'), options), RespProtocolError);
+  assert.throws(() => decodeRespValue(Buffer.from('*1\r\n*1\r\n*0\r\n'), options), RespProtocolError);
+  assert.throws(() => decodeRespValue(Buffer.from('$10\r\n0123456789\r\n'), { ...options, maxBulkStringBytes: 10, maxFrameBytes: 8, maxBufferedBytes: 32 }), RespProtocolError);
+});
+
+test('decoder rejects RESP3 values when configured for RESP2', () => {
+  for (const prefix of ['_\r\n', '#t\r\n', ',1.0\r\n', '(123\r\n', '!0\r\n', '=4\r\ntxt:\r\n', '%0\r\n', '|0\r\n+ok\r\n', '~0\r\n', '>0\r\n', '$?\r\n;0\r\n', '*?\r\n.\r\n']) {
+    assert.throws(() => decodeRespValue(Buffer.from(prefix), { protocolVersion: 2 }), RespProtocolError);
+  }
+});
+
+test('command encoder uses arrays of binary-safe bulk strings', () => {
+  const binary = Buffer.from([0, 13, 10, 255]);
+  assert.deepStrictEqual(
+    encodeCommand(['SET', 'key', binary, 42n]),
+    Buffer.concat([
+      Buffer.from('*4\r\n$3\r\nSET\r\n$3\r\nkey\r\n$4\r\n'),
+      binary,
+      Buffer.from('\r\n$2\r\n42\r\n'),
+    ]),
+  );
+  assert.throws(() => encodeCommand([]), TypeError);
+  assert.throws(() => encodeCommand(['PING', Number.POSITIVE_INFINITY]), TypeError);
+});
+
+test('encoder rejects protocol and value violations', () => {
+  assert.throws(() => encodeRespValue(nullValue(), { protocolVersion: 2 }), RespProtocolError);
+  assert.throws(() => encodeRespValue(simpleString('line\nbreak')), TypeError);
+  assert.throws(() => encodeRespValue(integer(1n << 63n)), RangeError);
+  assert.throws(() => encodeRespValue(bigNumber('1.5')), TypeError);
+  assert.throws(() => encodeRespValue(verbatimString('txt', 'x'), { maxOutputBytes: 4 }), RespProtocolError);
+  assert.throws(() => encodeCommand(['PING', 'PONG'], { maxAggregateElements: 1 }), RespProtocolError);
+});

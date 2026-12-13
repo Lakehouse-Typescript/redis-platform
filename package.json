@@ -1,0 +1,72 @@
+{
+  "name": "@lakehouse-typescript/redis-protocol",
+  "version": "0.1.0",
+  "description": "RESP2 and RESP3 wire protocol codecs, clients, and servers for Node.js.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/redis-protocol.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/redis-protocol#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/redis-protocol/issues"
+  },
+  "keywords": [
+    "redis",
+    "resp",
+    "resp2",
+    "resp3",
+    "protocol",
+    "wire-protocol",
+    "client",
+    "server",
+    "typescript",
+    "nodejs"
+  ],
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "default": "./dist/types.js"
+    },
+    "./decoder": {
+      "types": "./dist/decoder.d.ts",
+      "default": "./dist/decoder.js"
+    },
+    "./encoder": {
+      "types": "./dist/encoder.d.ts",
+      "default": "./dist/encoder.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.types.json",
+    "test": "npm run build && npm run typecheck && node --test",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.3"
+  },
+  "license": "Apache-2.0"
+}
