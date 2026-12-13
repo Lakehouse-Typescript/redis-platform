@@ -1,11 +1,11 @@
-# redis-protocol
+# redis-platform
 
-`redis-protocol` is a TypeScript RESP2 and RESP3 wire protocol library for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
+`redis-platform` is a TypeScript RESP2 and RESP3 toolkit for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
 
 ## Install
 
 ```sh
-npm install @lakehouse-typescript/redis-protocol
+npm install redis-platform
 ```
 
 The package supports Node.js 22.15 and later.
@@ -15,7 +15,7 @@ The package supports Node.js 22.15 and later.
 `RedisProtocolClient` connects over TCP, a Unix socket, or TLS. It negotiates RESP3 by default and falls back to RESP2 when the server supports RESP2 only. Commands and pipeline replies use the `RespValue` union, which preserves binary values and RESP data types.
 
 ```ts
-import { RedisProtocolClient } from '@lakehouse-typescript/redis-protocol';
+import { RedisProtocolClient } from 'redis-platform';
 
 const client = await RedisProtocolClient.connect({
   host: '127.0.0.1',
@@ -46,7 +46,7 @@ Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaul
 `encodeRespValue()` and `RespDecoder` handle RESP2 and RESP3 simple values, errors, integers, bulk strings, arrays, nulls, maps, attributes, sets, pushes, verbatim strings, doubles, big numbers, and streamed encodings. Decoder and encoder options set frame, buffer, aggregate, depth, and output limits.
 
 ```ts
-import { RespDecoder, encodeCommand } from '@lakehouse-typescript/redis-protocol';
+import { RespDecoder, encodeCommand } from 'redis-platform';
 
 const request = encodeCommand(['HGET', 'profile', 'name']);
 const decoder = new RespDecoder({ protocolVersion: 3 });
@@ -67,7 +67,7 @@ import {
   nullBulkString,
   simpleError,
   simpleString,
-} from '@lakehouse-typescript/redis-protocol';
+} from 'redis-platform';
 
 const values = new Map<string, Buffer>();
 const server = createRedisProtocolServer({

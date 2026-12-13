@@ -1,14 +1,14 @@
 {
-  "name": "@lakehouse-typescript/redis-protocol",
+  "name": "redis-platform",
   "version": "0.1.0",
-  "description": "RESP2 and RESP3 wire protocol codecs, clients, and servers for Node.js.",
+  "description": "RESP2 and RESP3 codecs, clients, and callback-driven servers for Node.js.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Lakehouse-Typescript/redis-protocol.git"
+    "url": "git+https://github.com/Lakehouse-Typescript/redis-platform.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/redis-protocol#readme",
+  "homepage": "https://github.com/Lakehouse-Typescript/redis-platform#readme",
   "bugs": {
-    "url": "https://github.com/Lakehouse-Typescript/redis-protocol/issues"
+    "url": "https://github.com/Lakehouse-Typescript/redis-platform/issues"
   },
   "keywords": [
     "redis",
@@ -17,6 +17,7 @@
     "resp3",
     "protocol",
     "wire-protocol",
+    "redis-platform",
     "client",
     "server",
     "typescript",
