@@ -1,9 +1,5 @@
-export class RespProtocolError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = 'RespProtocolError';
-  }
-}
+import { RespProtocolError } from './error-definitions.js';
+export { RespProtocolError } from './error-definitions.js';
 
 export class RespUnexpectedEofError extends RespProtocolError {
   constructor(message = 'Input ended in the middle of a RESP value') {
@@ -12,27 +8,8 @@ export class RespUnexpectedEofError extends RespProtocolError {
   }
 }
 
-export class RedisServerError extends Error {
-  constructor(
-    message: string,
-    readonly code: string | undefined,
-    readonly response: Buffer,
-  ) {
-    super(message);
-    this.name = 'RedisServerError';
-  }
-}
+export { RedisServerError } from './error-definitions.js';
 
-export class RedisCommandError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RedisCommandError';
-  }
-}
+export { RedisCommandError } from './error-definitions.js';
 
-export class RedisCommandTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`Redis command timed out after ${timeoutMs} ms`);
-    this.name = 'RedisCommandTimeoutError';
-  }
-}
+export { RedisCommandTimeoutError } from './error-definitions.js';

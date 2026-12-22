@@ -25,6 +25,7 @@ type TryValueResult = RespValue | typeof NEED_MORE | typeof NO_VALUE;
 
 interface DecoderLimits {
   readonly protocolVersion: RespProtocolVersion;
+  readonly allowEmptyLines: boolean;
   readonly maxBulkStringBytes: number;
   readonly maxLineBytes: number;
   readonly maxAggregateElements: number;
@@ -87,7 +88,8 @@ class BufferAccumulator {
 }
 
 class ByteQueue {
-  private readonly chunks: Buffer[] = [];
+  private readonly chunks: (Buffer | undefined)[] = [];
+  private chunkIndex = 0;
   private firstChunkOffset = 0;
   private size = 0;
   private activeLine: BufferAccumulator | undefined;
@@ -116,7 +118,7 @@ class ByteQueue {
   }
 
   peekByte(): number | undefined {
-    const chunk = this.chunks[0];
+    const chunk = this.chunks[this.chunkIndex];
     return chunk === undefined ? undefined : chunk[this.firstChunkOffset];
   }
 
@@ -149,7 +151,7 @@ class ByteQueue {
     if (length === 0) {
       return Buffer.alloc(0);
     }
-    const first = this.chunks[0];
+    const first = this.chunks[this.chunkIndex];
     if (first === undefined) {
       throw new Error('RESP byte queue accounting error');
     }
@@ -163,7 +165,7 @@ class ByteQueue {
     const result = Buffer.allocUnsafe(length);
     let written = 0;
     while (written < length) {
-      const chunk = this.chunks[0];
+      const chunk = this.chunks[this.chunkIndex];
       if (chunk === undefined) {
         throw new Error('RESP byte queue accounting error');
       }
@@ -177,6 +179,28 @@ class ByteQueue {
   }
 
   readLine(): Buffer | undefined {
+    if (!this.lineSawCarriageReturn && (this.activeLine?.length ?? 0) === 0) {
+      const chunk = this.chunks[this.chunkIndex];
+      if (chunk !== undefined) {
+        const start = this.firstChunkOffset;
+        const carriageReturn = chunk.indexOf(0x0d, start);
+        const newline = chunk.indexOf(0x0a, start);
+        const delimiter = carriageReturn < 0 ? newline : newline < 0 ? carriageReturn : Math.min(carriageReturn, newline);
+        if (delimiter >= 0 && delimiter - start > this.maxLineBytes) {
+          throw new RespProtocolError(`RESP payload exceeds the ${this.maxLineBytes}-byte limit`);
+        }
+        if (newline >= 0 && (carriageReturn < 0 || newline < carriageReturn)) {
+          throw new RespProtocolError('RESP lines must end with CRLF, not LF');
+        }
+        if (carriageReturn >= 0 && carriageReturn + 1 < chunk.length) {
+          if (chunk[carriageReturn + 1] !== 0x0a) throw new RespProtocolError('RESP lines must end with CRLF');
+          const line = Buffer.from(chunk.subarray(start, carriageReturn));
+          this.consume(carriageReturn - start + 2);
+          this.activeLine = undefined;
+          return line;
+        }
+      }
+    }
     this.activeLine ??= new BufferAccumulator(this.maxLineBytes);
     while (true) {
       const byte = this.readByte();
@@ -209,7 +233,7 @@ class ByteQueue {
     }
     let remaining = length;
     while (remaining > 0) {
-      const chunk = this.chunks[0];
+      const chunk = this.chunks[this.chunkIndex];
       if (chunk === undefined) {
         throw new Error('RESP byte queue accounting error');
       }
@@ -220,8 +244,15 @@ class ByteQueue {
       this.totalConsumed += count;
       remaining -= count;
       if (this.firstChunkOffset === chunk.length) {
-        this.chunks.shift();
+        this.chunks[this.chunkIndex++] = undefined;
         this.firstChunkOffset = 0;
+        if (this.chunkIndex === this.chunks.length) {
+          this.chunks.length = 0;
+          this.chunkIndex = 0;
+        } else if (this.chunkIndex >= 1024 && this.chunkIndex * 2 >= this.chunks.length) {
+          this.chunks.splice(0, this.chunkIndex);
+          this.chunkIndex = 0;
+        }
       }
     }
   }
@@ -274,6 +305,7 @@ export class RespDecoder {
   private readonly limits: DecoderLimits;
   private readonly stack: AggregateFrame[] = [];
   private pending: PendingValue | undefined;
+  private pendingEmptyLine = false;
   private frameStart = 0;
   private totalAggregateElements = 0;
   private finished = false;
@@ -326,7 +358,7 @@ export class RespDecoder {
       return;
     }
     this.finished = true;
-    if (this.queue.bufferedBytes !== 0 || this.queue.hasPartialLine || this.pending !== undefined || this.stack.length !== 0) {
+    if (this.queue.bufferedBytes !== 0 || this.queue.hasPartialLine || this.pendingEmptyLine || this.pending !== undefined || this.stack.length !== 0) {
       this.failed = true;
       throw new RespUnexpectedEofError();
     }
@@ -334,10 +366,27 @@ export class RespDecoder {
 
   private parseAvailable(output: RespValue[]): void {
     while (true) {
+      if (this.pendingEmptyLine) {
+        const newline = this.queue.readByte();
+        if (newline === undefined) return;
+        if (newline !== 0x0a) throw new RespProtocolError('Empty RESP lines must end with CRLF');
+        this.pendingEmptyLine = false;
+        this.frameStart = this.queue.totalConsumed;
+      }
       if (this.pending === undefined) {
         const prefix = this.queue.readByte();
         if (prefix === undefined) {
           return;
+        }
+        if (this.limits.allowEmptyLines && this.stack.length === 0) {
+          if (prefix === 0x0d) {
+            this.pendingEmptyLine = true;
+            continue;
+          }
+          if (prefix === 0x0a) {
+            this.frameStart = this.queue.totalConsumed;
+            continue;
+          }
         }
         this.pending = createPending(prefix, this.stack, this.limits.protocolVersion);
       }
@@ -861,6 +910,7 @@ function assertTerminator(frame: Buffer): void {
 function resolveLimits(options: RespDecoderOptions): DecoderLimits {
   const limits: DecoderLimits = {
     protocolVersion: options.protocolVersion ?? 3,
+    allowEmptyLines: options.allowEmptyLines ?? false,
     maxBulkStringBytes: options.maxBulkStringBytes ?? defaultMaxBulkStringBytes,
     maxLineBytes: options.maxLineBytes ?? defaultMaxLineBytes,
     maxAggregateElements: options.maxAggregateElements ?? defaultMaxAggregateElements,

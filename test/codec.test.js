@@ -28,6 +28,19 @@ import {
   verbatimString,
 } from '../dist/index.js';
 
+test('optionally skips empty lines between commands across chunks', () => {
+  const decoder = new RespDecoder({ allowEmptyLines: true });
+  assert.deepEqual(decoder.push(Buffer.from('\r')), []);
+  assert.deepEqual(decoder.push(Buffer.from('\n*1\r\n$4\r\nPING\r')), []);
+  assert.deepEqual(decoder.push(Buffer.from('\n\r\n+OK\r\n')), [array([bulkString('PING')]), simpleString('OK')]);
+  decoder.finish();
+  assert.throws(() => decodeRespValue(Buffer.from('\r\n+OK\r\n')), RespProtocolError);
+  const truncated = new RespDecoder({ allowEmptyLines: true });
+  truncated.push(Buffer.from('\r'));
+  assert.throws(() => truncated.finish(), RespUnexpectedEofError);
+  assert.throws(() => new RespDecoder({ allowEmptyLines: true }).push(Buffer.from('\rX')), RespProtocolError);
+});
+
 test('RESP2 values preserve binary payloads and legacy null forms', () => {
   const values = [
     simpleString('OK'),

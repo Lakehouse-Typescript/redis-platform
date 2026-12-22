@@ -3,6 +3,7 @@ import { createServer as createTlsServer } from 'node:tls';
 import { RedisCommandError, RespProtocolError } from './errors.js';
 import { RespDecoder } from './decoder.js';
 import { encodeRespValue } from './encoder.js';
+import { noReply } from './types.js';
 import {
   array,
   bulkString,
@@ -28,6 +29,8 @@ const defaultPort = 6379;
 const defaultMaxConnections = 10_000;
 const defaultMaxPendingCommands = 10_000;
 const defaultMaxResponseBytes = 512 * 1024 * 1024 + 1024 * 1024;
+const maxBufferedReplies = 256;
+const maxBufferedReplyBytes = 64 * 1024;
 
 interface MutableSession {
   id: number;
@@ -47,8 +50,14 @@ interface ActiveClient {
   readonly socket: Socket;
   readonly session: MutableSession;
   readonly decoder: RespDecoder;
-  readonly requests: QueuedRequest[];
+  readonly requests: (QueuedRequest | undefined)[];
+  requestIndex: number;
+  pendingInput: Buffer | undefined;
   readonly reportedErrors: WeakSet<Error>;
+  readonly replyBuffers: Buffer[];
+  replyBytes: number;
+  replyFlush: NodeJS.Immediate | undefined;
+  writeBytes: number;
   writeQueue: Promise<void>;
   ready: Promise<void>;
   processing: boolean;
@@ -56,12 +65,45 @@ interface ActiveClient {
   stopping: boolean;
   closingAfterReply: boolean;
   inputEnded: boolean;
+  decoderFinished: boolean;
   currentAbort: AbortController | undefined;
 }
 
 interface CommandOutcome {
-  readonly value: RespCommandResponse;
+  readonly value: RespCommandResponse | typeof noReply;
   readonly closeAfterWrite?: true;
+}
+
+function queuedRequests(client: ActiveClient): number {
+  return client.requests.length - client.requestIndex;
+}
+
+function clearRequests(client: ActiveClient): void {
+  client.requests.length = 0;
+  client.requestIndex = 0;
+}
+
+function clearReplies(client: ActiveClient): void {
+  if (client.replyFlush !== undefined) {
+    clearImmediate(client.replyFlush);
+    client.replyFlush = undefined;
+  }
+  client.replyBuffers.length = 0;
+  client.replyBytes = 0;
+}
+
+function takeRequest(client: ActiveClient): QueuedRequest | undefined {
+  const request = client.requests[client.requestIndex];
+  if (request === undefined) return undefined;
+  client.requests[client.requestIndex] = undefined;
+  client.requestIndex += 1;
+  if (client.requestIndex === client.requests.length) {
+    clearRequests(client);
+  } else if (client.requestIndex >= 1024 && client.requestIndex * 2 >= client.requests.length) {
+    client.requests.splice(0, client.requestIndex);
+    client.requestIndex = 0;
+  }
+  return request;
 }
 
 interface ParsedHello {
@@ -194,9 +236,15 @@ export class RedisProtocolServer {
     const client: ActiveClient = {
       socket,
       session,
-      decoder: new RespDecoder({ ...this.options.decoderOptions, protocolVersion: 3 }),
+      decoder: new RespDecoder({ ...this.options.decoderOptions, protocolVersion: 3, allowEmptyLines: true }),
       requests: [],
+      requestIndex: 0,
+      pendingInput: undefined,
       reportedErrors: new WeakSet(),
+      replyBuffers: [],
+      replyBytes: 0,
+      replyFlush: undefined,
+      writeBytes: 0,
       writeQueue: Promise.resolve(),
       ready: Promise.resolve(),
       processing: false,
@@ -204,6 +252,7 @@ export class RedisProtocolServer {
       stopping: false,
       closingAfterReply: false,
       inputEnded: false,
+      decoderFinished: false,
       currentAbort: undefined,
     };
     this.clients.add(client);
@@ -231,17 +280,39 @@ export class RedisProtocolServer {
       return;
     }
     try {
-      for (const value of client.decoder.push(chunk)) {
-        if (client.requests.length + (client.processing ? 1 : 0) >= this.maxPendingCommands) {
-          throw new RespProtocolError(`Client exceeded the ${this.maxPendingCommands}-command queue limit`);
-        }
-        client.requests.push({ value });
+      client.socket.pause();
+      if (client.pendingInput !== undefined) {
+        throw new Error('Redis client received input while its socket was paused');
       }
+      client.pendingInput = chunk;
+      this.pumpInput(client);
       this.process(client);
     } catch (cause) {
       const error = toError(cause);
       this.reportClientError(client, error);
       this.stopClient(client, error);
+    }
+  }
+
+  private pumpInput(client: ActiveClient): void {
+    while (client.pendingInput !== undefined) {
+      const capacity = this.maxPendingCommands - queuedRequests(client) - Number(client.currentAbort !== undefined);
+      if (capacity <= 0) return;
+
+      // A top-level RESP value consumes at least one new byte. Limiting the
+      // input slice to the available slots keeps the decoded queue bounded.
+      const size = Math.min(capacity, client.pendingInput.length);
+      const input = client.pendingInput.subarray(0, size);
+      client.pendingInput = size === client.pendingInput.length ? undefined : client.pendingInput.subarray(size);
+      for (const value of client.decoder.push(input)) client.requests.push({ value });
+    }
+
+    if (client.inputEnded && !client.decoderFinished) {
+      client.decoder.finish();
+      client.decoderFinished = true;
+    }
+    if (!client.inputEnded && queuedRequests(client) + Number(client.currentAbort !== undefined) < this.maxPendingCommands) {
+      client.socket.resume();
     }
   }
 
@@ -251,7 +322,7 @@ export class RedisProtocolServer {
     }
     client.inputEnded = true;
     try {
-      client.decoder.finish();
+      this.pumpInput(client);
       this.process(client);
     } catch (cause) {
       const error = toError(cause);
@@ -269,7 +340,9 @@ export class RedisProtocolServer {
       return;
     }
     client.stopping = true;
-    client.requests.length = 0;
+    clearRequests(client);
+    clearReplies(client);
+    client.pendingInput = undefined;
     client.currentAbort?.abort(abortReason);
     if (socketError === undefined) {
       client.socket.destroy();
@@ -284,7 +357,9 @@ export class RedisProtocolServer {
     }
     client.closed = true;
     client.stopping = true;
-    client.requests.length = 0;
+    clearRequests(client);
+    clearReplies(client);
+    client.pendingInput = undefined;
     client.currentAbort?.abort(new Error('Redis client disconnected'));
     this.clients.delete(client);
     const closeHook = Promise.resolve()
@@ -312,8 +387,8 @@ export class RedisProtocolServer {
   private async processQueue(client: ActiveClient): Promise<void> {
     try {
       await client.ready;
-      while (!client.closed && !client.stopping && !client.closingAfterReply && client.requests.length > 0) {
-        const request = client.requests.shift();
+      while (!client.closed && !client.stopping && !client.closingAfterReply && queuedRequests(client) > 0) {
+        const request = takeRequest(client);
         if (request === undefined) {
           break;
         }
@@ -329,24 +404,32 @@ export class RedisProtocolServer {
           }
           outcome = { value: commandErrorValue(cause) };
         }
-        client.currentAbort = undefined;
         if (client.closed || client.stopping) {
           return;
         }
-        await this.writeValue(client, outcome.value);
+        if (outcome.value !== noReply) {
+          await this.writeValue(client, outcome.value);
+        }
+        client.currentAbort = undefined;
         if (outcome.closeAfterWrite === true) {
           client.closingAfterReply = true;
-          client.requests.length = 0;
+          clearRequests(client);
+          client.pendingInput = undefined;
+          await this.flushReplies(client);
           client.socket.end();
           return;
         }
+        this.pumpInput(client);
       }
-      if (client.inputEnded && !client.closed && !client.stopping) {
-        client.socket.end();
+      if (!client.closed && !client.stopping) {
+        await this.flushReplies(client);
+        if (client.inputEnded && client.decoderFinished) {
+          client.socket.end();
+        }
       }
     } finally {
       client.processing = false;
-      if (!client.closed && !client.stopping && !client.closingAfterReply && client.requests.length > 0) {
+      if (!client.closed && !client.stopping && !client.closingAfterReply && queuedRequests(client) > 0) {
         this.process(client);
       }
     }
@@ -423,9 +506,16 @@ export class RedisProtocolServer {
       signal,
       sendPush: (value) => this.writeValue(client, value, false),
     };
-    const response = await this.options.execute(execution) as RespValue;
+    const response = await this.options.execute(execution) as RespValue | typeof noReply;
+    if (response === noReply) {
+      return { value: noReply };
+    }
     if (!isCommandResponse(response)) {
-      throw new TypeError('RESP3 pushes must be sent with sendPush');
+      let core: RespValue = response;
+      for (let depth = 0; depth < 128 && core?.kind === 'attribute'; depth += 1) core = core.value;
+      throw new TypeError(core?.kind === 'push'
+        ? 'RESP3 pushes must be sent with sendPush'
+        : 'Redis command handler must return a RESP response');
     }
     return { value: response };
   }
@@ -534,7 +624,7 @@ export class RedisProtocolServer {
     try {
       const response = client.session.protocolVersion === 2
         ? toResp2(value, 0, { remainingBulkBytes: this.maxResponseBytes })
-        : value;
+        : toResp3(value);
       encoded = encodeRespValue(response, {
         protocolVersion: client.session.protocolVersion,
         maxOutputBytes: this.maxResponseBytes,
@@ -545,12 +635,53 @@ export class RedisProtocolServer {
       if (!commandReply) {
         return Promise.reject(error);
       }
-      encoded = encodeRespValue(simpleError('ERR'), {
+      const detail = 'ERR invalid command response';
+      const message = detail.length + 3 <= this.maxResponseBytes ? detail : 'ERR';
+      encoded = encodeRespValue(simpleError(message), {
         protocolVersion: client.session.protocolVersion,
         maxOutputBytes: this.maxResponseBytes,
       });
     }
-    const operation = client.writeQueue.then(() => writeSocket(client.socket, encoded));
+    if (commandReply) {
+      client.replyBuffers.push(encoded);
+      client.replyBytes += encoded.length;
+      if (client.replyBuffers.length >= maxBufferedReplies ||
+        client.replyBytes + client.writeBytes >= maxBufferedReplyBytes) {
+        return this.flushReplies(client);
+      }
+      if (client.replyFlush === undefined) {
+        client.replyFlush = setImmediate(() => {
+          client.replyFlush = undefined;
+          void this.flushReplies(client).catch(() => undefined);
+        });
+      }
+      return Promise.resolve();
+    }
+    // Pushes must follow any replies already produced by earlier commands.
+    void this.flushReplies(client).catch(() => undefined);
+    return this.queueWrite(client, encoded);
+  }
+
+  private flushReplies(client: ActiveClient): Promise<void> {
+    if (client.replyFlush !== undefined) {
+      clearImmediate(client.replyFlush);
+      client.replyFlush = undefined;
+    }
+    const [first] = client.replyBuffers;
+    if (first === undefined) {
+      return client.writeQueue;
+    }
+    const bytes = client.replyBuffers.length === 1
+      ? first
+      : Buffer.concat(client.replyBuffers, client.replyBytes);
+    client.replyBuffers.length = 0;
+    client.replyBytes = 0;
+    return this.queueWrite(client, bytes);
+  }
+
+  private queueWrite(client: ActiveClient, bytes: Buffer): Promise<void> {
+    client.writeBytes += bytes.length;
+    const operation = client.writeQueue.then(() => writeSocket(client.socket, bytes));
     client.writeQueue = operation.catch((cause: unknown) => {
       if (client.closed || client.stopping) {
         return;
@@ -558,6 +689,8 @@ export class RedisProtocolServer {
       const error = toError(cause);
       this.reportClientError(client, error);
       this.stopClient(client, error);
+    }).finally(() => {
+      client.writeBytes -= bytes.length;
     });
     return operation;
   }
@@ -620,12 +753,21 @@ function parseRequest(value: RespValue, protocolVersion: RespProtocolVersion): {
   return { args };
 }
 
-function isCommandResponse(value: RespValue): value is RespCommandResponse {
+const commandResponseKinds = new Set([
+  'simple-string', 'simple-error', 'integer', 'bulk-string', 'null-bulk-string',
+  'array', 'null-array', 'null', 'boolean', 'double', 'big-number', 'bulk-error',
+  'verbatim-string', 'map', 'set', 'streamed-bulk-string',
+]);
+
+function isCommandResponse(value: unknown): value is RespCommandResponse {
   let core = value;
-  while (core.kind === 'attribute') {
+  for (let depth = 0; depth <= 128; depth += 1) {
+    if (typeof core !== 'object' || core === null || !('kind' in core)) return false;
+    if (core.kind !== 'attribute') return typeof core.kind === 'string' && commandResponseKinds.has(core.kind);
+    if (!('value' in core)) return false;
     core = core.value;
   }
-  return core.kind !== 'push';
+  return false;
 }
 
 function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion): ParsedHello | undefined {
@@ -698,6 +840,34 @@ function sessionView(session: MutableSession): RedisSessionContext {
 
 interface Resp2ConversionBudget {
   remainingBulkBytes: number;
+}
+
+function toResp3(value: RespCommandResponse, depth?: number): RespCommandResponse;
+function toResp3(value: RespValue, depth?: number): RespValue;
+function toResp3(value: RespValue, depth = 0): RespValue {
+  if (depth > 128) {
+    throw new RespProtocolError('Command response exceeds the maximum nesting depth');
+  }
+  switch (value.kind) {
+    case 'null-bulk-string':
+    case 'null-array':
+      return { kind: 'null' };
+    case 'array':
+    case 'set':
+      return { ...value, items: value.items.map((item) => toResp3(item, depth + 1)) };
+    case 'map':
+      return { ...value, entries: value.entries.map(([key, item]) => [toResp3(key, depth + 1), toResp3(item, depth + 1)] as const) };
+    case 'attribute':
+      return {
+        ...value,
+        entries: value.entries.map(([key, item]) => [toResp3(key, depth + 1), toResp3(item, depth + 1)] as const),
+        value: toResp3(value.value, depth + 1),
+      };
+    case 'push':
+      return { ...value, items: [value.items[0], ...value.items.slice(1).map((item) => toResp3(item, depth + 1))] };
+    default:
+      return value;
+  }
 }
 
 function toResp2(

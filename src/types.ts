@@ -3,6 +3,9 @@ import type { ConnectionOptions, TlsOptions } from 'node:tls';
 export type RespProtocolVersion = 2 | 3;
 export type RespProtocolPreference = RespProtocolVersion | 'auto';
 
+/** Return after sending push acknowledgements for a command without a separate reply. */
+export const noReply: unique symbol = Symbol('noReply');
+
 export interface RespSimpleString {
   readonly kind: 'simple-string';
   readonly value: Buffer;
@@ -126,6 +129,8 @@ export type RespValue =
 
 export interface RespDecoderOptions {
   readonly protocolVersion?: RespProtocolVersion;
+  /** Ignore empty lines between top-level values, as Redis does for pipelined commands. */
+  readonly allowEmptyLines?: boolean;
   readonly maxBulkStringBytes?: number;
   readonly maxLineBytes?: number;
   readonly maxAggregateElements?: number;
@@ -211,7 +216,10 @@ export interface RedisProtocolServerOptions {
   readonly decoderOptions?: RespDecoderOptions;
   readonly maxResponseBytes?: number;
   readonly authenticate?: (request: RedisAuthenticationRequest) => boolean | Promise<boolean>;
-  readonly execute: (request: RedisCommandRequest) => RespCommandResponse | Promise<RespCommandResponse>;
+  readonly execute: (request: RedisCommandRequest) =>
+    | RespCommandResponse
+    | typeof noReply
+    | Promise<RespCommandResponse | typeof noReply>;
   readonly onConnect?: (session: RedisSessionContext) => void | Promise<void>;
   readonly onClose?: (session: RedisSessionContext) => void | Promise<void>;
   readonly onError?: (error: Error, session?: RedisSessionContext) => void;

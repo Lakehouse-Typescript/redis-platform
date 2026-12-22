@@ -46,7 +46,8 @@ interface EncodedCommand {
 
 export class RedisProtocolClient {
   private readonly decoder: RespDecoder;
-  private readonly pending: PendingCommand[] = [];
+  private readonly pending: (PendingCommand | undefined)[] = [];
+  private pendingIndex = 0;
   private readonly pushListeners = new Set<(value: RespValue) => void>();
   private readonly maxPendingCommands: number;
   private readonly maxQueuedBytes: number;
@@ -132,7 +133,21 @@ export class RedisProtocolClient {
   }
 
   get pendingCommandCount(): number {
-    return this.pending.length;
+    return this.pending.length - this.pendingIndex;
+  }
+
+  private takePending(): PendingCommand | undefined {
+    const pending = this.pending[this.pendingIndex];
+    if (pending === undefined) return undefined;
+    this.pending[this.pendingIndex++] = undefined;
+    if (this.pendingIndex === this.pending.length) {
+      this.pending.length = 0;
+      this.pendingIndex = 0;
+    } else if (this.pendingIndex >= 1024 && this.pendingIndex * 2 >= this.pending.length) {
+      this.pending.splice(0, this.pendingIndex);
+      this.pendingIndex = 0;
+    }
+    return pending;
   }
 
   onPush(listener: (value: RespValue) => void): () => void {
@@ -151,7 +166,7 @@ export class RedisProtocolClient {
       return Promise.reject(abortError(options.signal));
     }
     validateTimeout(options.timeoutMs ?? this.commandTimeoutMs, 'timeoutMs');
-    if (this.pending.length >= this.maxPendingCommands) {
+    if (this.pendingCommandCount >= this.maxPendingCommands) {
       return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxPendingCommands} commands`));
     }
     const availableQueuedBytes = this.maxQueuedBytes - this.queuedWriteBytes;
@@ -174,7 +189,7 @@ export class RedisProtocolClient {
   pipeline(
     commands: readonly (readonly RespCommandArgument[])[],
     options: RedisCommandOptions = {},
-  ): Promise<RespValue[]> {
+  ): Promise<(RespValue | RedisServerError)[]> {
     if (commands.length === 0) {
       return Promise.resolve([]);
     }
@@ -193,7 +208,7 @@ export class RedisProtocolClient {
       return Promise.reject(abortError(options.signal));
     }
     validateTimeout(options.timeoutMs ?? this.commandTimeoutMs, 'timeoutMs');
-    if (commands.length > this.maxPendingCommands - this.pending.length) {
+    if (commands.length > this.maxPendingCommands - this.pendingCommandCount) {
       return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxPendingCommands} commands`));
     }
 
@@ -226,7 +241,12 @@ export class RedisProtocolClient {
       encoded.push({ args, bytes });
       byteLength += bytes.length;
     }
-    return Promise.all(this.enqueueCommands(encoded, options));
+    return Promise.all(this.enqueueCommands(encoded, options).map((reply) =>
+      reply.catch((error: unknown) => {
+        if (error instanceof RedisServerError) return error;
+        throw error;
+      }),
+    ));
   }
 
   ping(payload?: RespCommandArgument, options: RedisCommandOptions = {}): Promise<RespValue> {
@@ -352,7 +372,7 @@ export class RedisProtocolClient {
       return commands.map(() => Promise.reject(abortError(options.signal)));
     }
     validateTimeout(options.timeoutMs ?? this.commandTimeoutMs, 'timeoutMs');
-    if (commands.length > this.maxPendingCommands - this.pending.length) {
+    if (commands.length > this.maxPendingCommands - this.pendingCommandCount) {
       const error = new RangeError(`Redis client cannot queue more than ${this.maxPendingCommands} commands`);
       return commands.map(() => Promise.reject(error));
     }
@@ -373,7 +393,7 @@ export class RedisProtocolClient {
       pendingEntries.push(entry.pending);
       promises.push(entry.promise);
     }
-    this.pending.push(...pendingEntries);
+    for (const pending of pendingEntries) this.pending.push(pending);
     this.queuedWriteBytes += byteLength;
     void this.queueWrite(bytes);
     return promises;
@@ -527,7 +547,7 @@ export class RedisProtocolClient {
     }
 
     const acknowledgement = getPubSubKind(core);
-    const head = this.pending[0];
+    const head = this.pending[this.pendingIndex];
     const matchingSubscriptionAck = acknowledgement !== undefined
       && head?.subscription !== undefined
       && head.subscription.acknowledgement === acknowledgement;
@@ -539,7 +559,7 @@ export class RedisProtocolClient {
       return;
     }
 
-    const pending = this.pending.shift();
+    const pending = this.takePending();
     if (pending === undefined) {
       throw new RespProtocolError('Received a Redis reply with no matching command');
     }
@@ -556,7 +576,7 @@ export class RedisProtocolClient {
 
   private handlePush(original: RespValue, core: RespValue): void {
     const kind = getPubSubKind(core);
-    const pending = this.pending[0];
+    const pending = this.pending[this.pendingIndex];
     if (kind !== undefined && pending?.subscription?.acknowledgement === kind) {
       const subscription = pending.subscription;
       subscription.responses.push(original);
@@ -572,7 +592,7 @@ export class RedisProtocolClient {
         complete = subscription.remaining <= 0;
       }
       if (complete) {
-        this.pending.shift();
+        this.takePending();
         this.clearPending(pending);
         pending.settled = true;
         pending.resolve(array(subscription.responses));
@@ -629,7 +649,8 @@ export class RedisProtocolClient {
   }
 
   private rejectPending(error: Error): void {
-    for (const pending of this.pending.splice(0)) {
+    let pending: PendingCommand | undefined;
+    while ((pending = this.takePending()) !== undefined) {
       this.clearPending(pending);
       if (!pending.settled) {
         pending.settled = true;

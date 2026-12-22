@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   RedisProtocolClient,
   RedisProtocolServer,
+  RedisServerError,
   array,
   attribute,
   boolean,
@@ -14,6 +15,7 @@ import {
   encodeRespValue,
   integer,
   map,
+  noReply,
   push,
   RespProtocolError,
   simpleError,
@@ -98,6 +100,11 @@ test('client pipelines commands in order and surfaces server errors', async () =
     const replies = await client.pipeline([['ECHOX', 'one'], ['ECHOX', 'two'], ['ECHOX', 'three']]);
     assert.deepStrictEqual(replies, [bulkString('one'), bulkString('two'), bulkString('three')]);
     assert.deepStrictEqual(calls, [['ECHOX', 'one'], ['ECHOX', 'two'], ['ECHOX', 'three']]);
+    const mixed = await client.pipeline([['ECHOX', 'before'], ['FAIL'], ['ECHOX', 'after']]);
+    assert.deepStrictEqual(mixed[0], bulkString('before'));
+    assert.ok(mixed[1] instanceof RedisServerError);
+    assert.equal(mixed[1].code, 'WRONGTYPE');
+    assert.deepStrictEqual(mixed[2], bulkString('after'));
     await assert.rejects(client.sendCommand(['FAIL']), (error) => error.name === 'RedisServerError' && error.code === 'WRONGTYPE');
   } finally {
     await client?.close();
@@ -107,23 +114,23 @@ test('client pipelines commands in order and surfaces server errors', async () =
 
 test('HELLO authentication gates commands and supports ACL usernames', async () => {
   const { server, port } = await startServer({
-    authenticate: async ({ username, password }) => username === 'alice' && password.equals(Buffer.from('secret')),
+    authenticate: async ({ username, password }) => username === 'user03' && password.equals(Buffer.from('secret')),
     execute: async ({ session }) => bulkString(session.username ?? ''),
   });
   try {
     const client = await RedisProtocolClient.connect({
       host: '127.0.0.1',
       port,
-      username: 'alice',
+      username: 'user03',
       password: 'secret',
     });
     try {
-      assert.deepStrictEqual(await client.sendCommand(['WHOAMI']), bulkString('alice'));
+      assert.deepStrictEqual(await client.sendCommand(['WHOAMI']), bulkString('user03'));
     } finally {
       await client.close();
     }
     await assert.rejects(
-      RedisProtocolClient.connect({ host: '127.0.0.1', port, username: 'alice', password: 'wrong' }),
+      RedisProtocolClient.connect({ host: '127.0.0.1', port, username: 'user03', password: 'wrong' }),
       (error) => error.name === 'RedisServerError' && error.code === 'WRONGPASS',
     );
   } finally {
@@ -181,6 +188,34 @@ test('client routes RESP3 push messages and collects subscription acknowledgemen
   } finally {
     await client?.close();
     await closeFakeServer(fakeServer);
+  }
+});
+
+test('server sends subscription acknowledgements without an extra reply', async () => {
+  for (const protocolVersion of [2, 3]) {
+    const { server, port } = await startServer({
+      execute: async ({ name, args, sendPush }) => {
+        if (name !== 'SUBSCRIBE') return simpleError('ERR unsupported command');
+        for (const [index, channel] of args.entries()) {
+          await sendPush(push([bulkString('subscribe'), bulkString(channel), integer(BigInt(index + 1))]));
+        }
+        return noReply;
+      },
+    });
+    let client;
+    try {
+      client = await RedisProtocolClient.connect({ host: '127.0.0.1', port, protocolVersion, commandTimeoutMs: 1000 });
+      const pushes = [];
+      client.onPush((value) => pushes.push(value));
+      const result = await client.sendCommand(['SUBSCRIBE', 'news', 'updates']);
+      assert.equal(result.kind, 'array');
+      assert.equal(result.items.length, 2);
+      assert.equal(pushes.length, 2);
+      assert.equal((await client.ping()).kind, 'simple-string');
+    } finally {
+      await client?.close();
+      await server.close();
+    }
   }
 });
 
@@ -374,6 +409,24 @@ test('server replies to queued commands after the client half-closes', async () 
     await closing;
   } finally {
     await client.close();
+    await server.close();
+  }
+});
+
+test('server accepts the empty line sent before the redis-cli pipe sentinel', async () => {
+  const { server, port } = await startServer();
+  const socket = createConnection({ host: '127.0.0.1', port });
+  const chunks = [];
+  try {
+    await once(socket, 'connect');
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.end(Buffer.concat([
+      encodeCommand(['PING']), Buffer.from('\r\n'), encodeCommand(['ECHO', 'sentinel']),
+    ]));
+    await once(socket, 'close');
+    assert.equal(Buffer.concat(chunks).toString(), '+PONG\r\n$8\r\nsentinel\r\n');
+  } finally {
+    socket.destroy();
     await server.close();
   }
 });
