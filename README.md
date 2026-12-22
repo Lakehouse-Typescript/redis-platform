@@ -2,6 +2,9 @@
 
 `redis-platform` is a TypeScript RESP2 and RESP3 toolkit for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
 
+[Quick start](#client) · [Development](#development) · [License](LICENSE)
+
+
 ## Install
 
 ```sh
@@ -40,6 +43,8 @@ try {
 Use `protocolVersion: 2` or `protocolVersion: 3` to select a protocol version explicitly. Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
 
 Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaults to `0`, and timeout values range from `0` through `2,147,483,647` milliseconds. A command timeout or abort ends the connection so later replies remain aligned with their commands.
+
+`pipeline()` returns replies in command order. An individual Redis error is returned as a `RedisServerError` in its position. Connection, timeout, and abort failures reject the pipeline.
 
 ## Codec
 
@@ -91,8 +96,21 @@ await server.listen();
 
 The `authenticate` callback receives the username, password bytes, and session context. `onConnect`, `onClose`, and `onError` provide lifecycle hooks; `server.close()` waits for asynchronous `onClose` hooks to finish. The server handles one command at a time per connection and preserves response order while pipelined commands are processed.
 
+For commands such as `SUBSCRIBE` that acknowledge through push messages, send each acknowledgement with `sendPush()` and return `noReply` from `execute`. The connection remains available for subsequent commands. Applications manage subscription state and remove it in `onClose`.
+
 ## Limits and connection options
 
 Client and server options expose connection timeouts, command queue sizes, frame and buffer limits, command and pipeline output limits, and response output limits. The default command and response byte limits include 1 MiB of framing overhead for Redis's standard 512 MiB bulk string limit. `maxQueuedBytes` bounds encoded command data waiting to be written; applications can tune these limits for their workloads.
 
 The RESP wire types and handshake follow the [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/).
+
+## Development
+
+Build and check the package from a local checkout.
+
+```sh
+npm install
+npm run build
+npm run typecheck
+npm test
+```
