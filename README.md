@@ -40,11 +40,33 @@ try {
 }
 ```
 
-Use `protocolVersion: 2` or `protocolVersion: 3` to select a protocol version explicitly. Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
+Use `protocolVersion: 2` or `protocolVersion: 3` to select a protocol version explicitly. Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
 
 Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaults to `0`, and timeout values range from `0` through `2,147,483,647` milliseconds. A command timeout or abort ends the connection so later replies remain aligned with their commands.
 
 `pipeline()` returns replies in command order. An individual Redis error is returned as a `RedisServerError` in its position. Connection, timeout, and abort failures reject the pipeline.
+
+`close()` stops accepting commands, waits for outstanding replies, and then closes the connection. After `closeTimeoutMs` (5 seconds by default, `0` to wait indefinitely) it ends the connection and rejects the commands that are still waiting, such as a blocking `BLPOP`. `destroy()` ends the connection immediately.
+
+### Recover a mutation after a timeout
+
+A timeout tells you when the client stopped waiting. The server may already
+have applied a command, and a callback can finish after the connection closes.
+Treat each outstanding mutation in a rejected pipeline as having an unknown
+outcome. Reconnect and check the stored result before repeating a mutation
+such as `INCR`.
+
+For a callback server, give each logical mutation a stable operation ID.
+Scope it to the caller and command, and store the request parameters and
+reply atomically with the mutation. A retry with matching parameters returns
+the saved reply. A different payload under the same ID returns a conflict.
+Keep receipts for the full retry window and pass the same ID to external
+services that support idempotency keys.
+
+The [lost-reply example](test/uncertain-outcome.test.js) aborts a client after
+a credit is applied, reconnects, and verifies the original balance. It uses
+an in-memory receipt map for a single process. Use durable transactional
+storage for recovery across restarts.
 
 ## Codec
 
@@ -58,6 +80,8 @@ const decoder = new RespDecoder({ protocolVersion: 3 });
 const replies = decoder.push(Buffer.from('%1\r\n+name\r\n$4\r\nAda!\r\n'));
 console.log(request, replies);
 ```
+
+`decoder.push(chunk, output)` appends decoded values to an array you provide. Values that precede a protocol error remain in that array when `push()` throws.
 
 The `values` helpers construct typed responses such as `bulkString()`, `integer()`, `map()`, `set()`, and `push()`. Integer values use `bigint`, and string payloads use `Buffer` to preserve their bytes.
 
@@ -94,13 +118,15 @@ const server = createRedisProtocolServer({
 await server.listen();
 ```
 
-The `authenticate` callback receives the username, password bytes, and session context. `onConnect`, `onClose`, and `onError` provide lifecycle hooks; `server.close()` waits for asynchronous `onClose` hooks to finish. The server handles one command at a time per connection and preserves response order while pipelined commands are processed.
+The `authenticate` callback receives the username, password bytes, and session context. `onConnect`, `onClose`, and `onError` provide lifecycle hooks; `server.close()` waits for asynchronous `onClose` hooks to finish. The server handles one command at a time per connection and preserves response order while pipelined commands are processed. Malformed input receives a protocol error reply after the commands before it complete, and the server then closes that connection.
+
+Throw `RedisCommandError` from `execute` or `authenticate` to send its message as the error reply. Any other error is passed to `onError`: `execute` errors are also sent to the client as `ERR <message>`, while `authenticate` errors are replaced with a generic reply.
 
 For commands such as `SUBSCRIBE` that acknowledge through push messages, send each acknowledgement with `sendPush()` and return `noReply` from `execute`. The connection remains available for subsequent commands. Applications manage subscription state and remove it in `onClose`.
 
 ## Limits and connection options
 
-Client and server options expose connection timeouts, command queue sizes, frame and buffer limits, command and pipeline output limits, and response output limits. The default command and response byte limits include 1 MiB of framing overhead for Redis's standard 512 MiB bulk string limit. `maxQueuedBytes` bounds encoded command data waiting to be written; applications can tune these limits for their workloads.
+Client and server options expose connection timeouts, command queue sizes, frame and buffer limits, command and pipeline output limits, and response output limits. The default command and response byte limits include 1 MiB of framing overhead for Redis's standard 512 MiB bulk string limit. On the client, `maxQueuedBytes` bounds encoded command data waiting to be written. On the server, it pauses reading from a connection while its waiting commands hold that much input (64 MiB by default). Applications can tune these limits for their workloads.
 
 The RESP wire types and handshake follow the [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/).
 

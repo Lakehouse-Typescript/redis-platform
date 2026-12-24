@@ -209,3 +209,21 @@ test('encoder rejects protocol and value violations', () => {
   assert.throws(() => encodeRespValue(verbatimString('txt', 'x'), { maxOutputBytes: 4 }), RespProtocolError);
   assert.throws(() => encodeCommand(['PING', 'PONG'], { maxAggregateElements: 1 }), RespProtocolError);
 });
+
+test('decoder keeps values that precede a protocol error', () => {
+  const output = [];
+  const decoder = new RespDecoder();
+  assert.throws(() => decoder.push(Buffer.from('+OK\r\n:1\r\n$abc\r\n'), output), RespProtocolError);
+  assert.deepEqual(output, [simpleString('OK'), integer(1)]);
+});
+
+test('command encoder measures multi-byte, byte array, and numeric arguments', () => {
+  const bytes = new Uint8Array([0xff, 0x0d, 0x0a, 0x00]).subarray(0, 3);
+  const args = ['SET', 'caf\u00e9 \u{1f600} \ud800', bytes, -1.5, 10n ** 20n, ''];
+  const expected = args.map((item) => bulkString(typeof item === 'object' ? item : String(item)));
+  const encoded = encodeCommand(args);
+  assert.deepEqual(decodeRespValue(encoded).items, expected);
+  assert.deepEqual(encodeCommand(args, { maxOutputBytes: encoded.length }), encoded);
+  assert.throws(() => encodeCommand(args, { maxOutputBytes: encoded.length - 1 }), RespProtocolError);
+  assert.throws(() => encodeCommand(['SET', undefined]), TypeError);
+});

@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createConnection, type Socket } from 'node:net';
+import { createConnection, isIP, type Socket } from 'node:net';
 import { connect as connectTls, type TLSSocket } from 'node:tls';
 import { RedisCommandTimeoutError, RedisServerError, RespProtocolError } from './errors.js';
 import { RespDecoder } from './decoder.js';
@@ -8,13 +8,16 @@ import { array } from './values.js';
 import type {
   RedisCommandOptions,
   RedisProtocolClientOptions,
+  RespBulkError,
   RespCommandArgument,
   RespProtocolPreference,
   RespProtocolVersion,
+  RespSimpleError,
   RespValue,
 } from './types.js';
 
 const defaultConnectTimeoutMs = 10_000;
+const defaultCloseTimeoutMs = 5_000;
 const defaultMaxPendingCommands = 10_000;
 const defaultMaxCommandBytes = 512 * 1024 * 1024 + 1024 * 1024;
 const defaultMaxQueuedBytes = 512 * 1024 * 1024 + 1024 * 1024;
@@ -23,8 +26,22 @@ const maxTimeoutMs = 2_147_483_647;
 
 type RedisSocket = Socket | TLSSocket;
 
+type SubscriptionScope = 'channel' | 'pattern' | 'shard';
+
+const subscriptionAcks = {
+  subscribe: { scope: 'channel', adds: true },
+  psubscribe: { scope: 'pattern', adds: true },
+  ssubscribe: { scope: 'shard', adds: true },
+  unsubscribe: { scope: 'channel', adds: false },
+  punsubscribe: { scope: 'pattern', adds: false },
+  sunsubscribe: { scope: 'shard', adds: false },
+} as const satisfies Record<string, { readonly scope: SubscriptionScope; readonly adds: boolean }>;
+
+type SubscriptionAck = keyof typeof subscriptionAcks;
+
 interface SubscriptionProgress {
-  readonly acknowledgement: 'subscribe' | 'psubscribe' | 'ssubscribe' | 'unsubscribe' | 'punsubscribe' | 'sunsubscribe';
+  readonly acknowledgement: SubscriptionAck;
+  /** Acknowledgements still expected, or `null` until every name in the scope is removed. */
   remaining: number | null;
   readonly responses: RespValue[];
 }
@@ -35,6 +52,7 @@ interface PendingCommand {
   readonly signal: AbortSignal | undefined;
   abortHandler: (() => void) | undefined;
   readonly subscription: SubscriptionProgress | undefined;
+  readonly name: string;
   timer: ReturnType<typeof setTimeout> | undefined;
   settled: boolean;
 }
@@ -61,7 +79,12 @@ export class RedisProtocolClient {
   private queuedWriteBytes = 0;
   private terminalError: Error | undefined;
   private currentProtocolVersion: RespProtocolVersion = 2;
-  private subscriptionCount = 0;
+  private readonly subscriptions: Record<SubscriptionScope, Set<string>> = {
+    channel: new Set(),
+    pattern: new Set(),
+    shard: new Set(),
+  };
+  private onPendingDrained: (() => void) | undefined;
   private helloResponse: RespValue | undefined;
   private closePromise: Promise<void> | undefined;
 
@@ -143,6 +166,7 @@ export class RedisProtocolClient {
     if (this.pendingIndex === this.pending.length) {
       this.pending.length = 0;
       this.pendingIndex = 0;
+      this.onPendingDrained?.();
     } else if (this.pendingIndex >= 1024 && this.pendingIndex * 2 >= this.pending.length) {
       this.pending.splice(0, this.pendingIndex);
       this.pendingIndex = 0;
@@ -165,7 +189,11 @@ export class RedisProtocolClient {
     if (options.signal?.aborted === true) {
       return Promise.reject(abortError(options.signal));
     }
-    validateTimeout(options.timeoutMs ?? this.commandTimeoutMs, 'timeoutMs');
+    try {
+      validateTimeout(options.timeoutMs ?? this.commandTimeoutMs, 'timeoutMs');
+    } catch (cause) {
+      return Promise.reject(cause);
+    }
     if (this.pendingCommandCount >= this.maxPendingCommands) {
       return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxPendingCommands} commands`));
     }
@@ -181,7 +209,7 @@ export class RedisProtocolClient {
       if (availableQueuedBytes <= this.maxCommandBytes && isOutputLimitError(cause)) {
         return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxQueuedBytes} command bytes`, { cause }));
       }
-      throw cause;
+      return Promise.reject(cause);
     }
     return this.enqueueCommands([{ args, bytes }], options)[0]!;
   }
@@ -311,16 +339,33 @@ export class RedisProtocolClient {
   }
 
   private async closeGracefully(): Promise<void> {
-    await this.writeQueue;
-    if (this.socket.closed) {
-      return;
-    }
     const closed = waitForSocketClose(this.socket);
-    if (!this.socket.destroyed) {
-      this.closing = true;
-      this.socket.end();
+    const timeoutMs = this.options.closeTimeoutMs ?? defaultCloseTimeoutMs;
+    const timer = timeoutMs === 0 ? undefined : setTimeout(() => {
+      this.failConnection(new Error(`Redis connection did not close within ${timeoutMs} ms`));
+    }, timeoutMs);
+    try {
+      await this.writeQueue;
+      // Redis drops unsent replies once it reads the end of the stream, so
+      // collect them before closing this side of the connection.
+      await this.waitForPendingReplies();
+      if (!this.socket.destroyed) {
+        this.closing = true;
+        this.socket.end();
+      }
+      await closed;
+    } finally {
+      clearTimeout(timer);
     }
-    await closed;
+  }
+
+  private waitForPendingReplies(): Promise<void> {
+    if (this.pendingCommandCount === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.onPendingDrained = resolve;
+    });
   }
 
   private buildHelloCommand(version: RespProtocolVersion): RespCommandArgument[] {
@@ -417,6 +462,7 @@ export class RedisProtocolClient {
       signal: options.signal,
       abortHandler: undefined,
       subscription: subscriptionProgress(args),
+      name: getCommandName(args),
       timer: undefined,
       settled: false,
     };
@@ -536,8 +582,12 @@ export class RedisProtocolClient {
   };
 
   private handleValue(value: RespValue): void {
-    assertValueForProtocol(value, this.currentProtocolVersion);
     const core = unwrapAttributes(value);
+    const head = this.pending[this.pendingIndex];
+    const replyVersion = head?.name === 'HELLO' && core.kind !== 'push' && !isErrorReply(core)
+      ? readHelloProtocolVersion(core)
+      : this.currentProtocolVersion;
+    assertValueForProtocol(value, replyVersion);
     if (core.kind === 'push') {
       if (this.currentProtocolVersion !== 3) {
         throw new RespProtocolError('Received a RESP3 push while using RESP2');
@@ -547,12 +597,11 @@ export class RedisProtocolClient {
     }
 
     const acknowledgement = getPubSubKind(core);
-    const head = this.pending[this.pendingIndex];
     const matchingSubscriptionAck = acknowledgement !== undefined
       && head?.subscription !== undefined
       && head.subscription.acknowledgement === acknowledgement;
     const subscribedMessage = this.currentProtocolVersion === 2
-      && this.subscriptionCount > 0
+      && this.isSubscribed()
       && acknowledgement !== undefined;
     if (matchingSubscriptionAck || subscribedMessage) {
       this.handlePush(value, core);
@@ -564,11 +613,17 @@ export class RedisProtocolClient {
       throw new RespProtocolError('Received a Redis reply with no matching command');
     }
     this.clearPending(pending);
-    const errorValue = unwrapAttributes(value);
-    if (errorValue.kind === 'simple-error' || errorValue.kind === 'bulk-error') {
+    if (isErrorReply(core)) {
       pending.settled = true;
-      pending.reject(createServerError(errorValue.value));
+      pending.reject(createServerError(core.value));
       return;
+    }
+    if (pending.name === 'HELLO') {
+      this.currentProtocolVersion = replyVersion;
+    } else if (pending.name === 'RESET') {
+      // RESET returns the connection to RESP2 and drops its subscriptions.
+      this.currentProtocolVersion = 2;
+      for (const names of Object.values(this.subscriptions)) names.clear();
     }
     pending.settled = true;
     pending.resolve(value);
@@ -576,17 +631,16 @@ export class RedisProtocolClient {
 
   private handlePush(original: RespValue, core: RespValue): void {
     const kind = getPubSubKind(core);
+    if (kind !== undefined && isSubscriptionAck(kind)) {
+      this.trackSubscription(kind, core);
+    }
     const pending = this.pending[this.pendingIndex];
     if (kind !== undefined && pending?.subscription?.acknowledgement === kind) {
       const subscription = pending.subscription;
       subscription.responses.push(original);
-      const count = readSubscriptionCount(core);
-      if (count !== undefined) {
-        this.subscriptionCount = count;
-      }
       let complete = false;
       if (subscription.remaining === null) {
-        complete = count === 0;
+        complete = this.subscriptions[subscriptionAcks[subscription.acknowledgement].scope].size === 0;
       } else {
         subscription.remaining -= 1;
         complete = subscription.remaining <= 0;
@@ -597,13 +651,35 @@ export class RedisProtocolClient {
         pending.settled = true;
         pending.resolve(array(subscription.responses));
       }
-    } else if (kind !== undefined && isSubscriptionAck(kind)) {
-      const count = readSubscriptionCount(core);
-      if (count !== undefined) {
-        this.subscriptionCount = count;
-      }
     }
     this.notifyPush(original);
+  }
+
+  private isSubscribed(): boolean {
+    return Object.values(this.subscriptions).some((names) => names.size > 0);
+  }
+
+  private trackSubscription(acknowledgement: SubscriptionAck, core: RespValue): void {
+    const { scope, adds } = subscriptionAcks[acknowledgement];
+    const names = this.subscriptions[scope];
+    const name = readSubscriptionName(core);
+    if (adds) {
+      if (name !== undefined) names.add(name);
+      return;
+    }
+    if (name === undefined) {
+      names.clear();
+    } else {
+      names.delete(name);
+    }
+    if (readSubscriptionCount(core) === 0) {
+      // Redis counts channels and patterns together, and shard channels apart.
+      names.clear();
+      if (scope !== 'shard') {
+        this.subscriptions.channel.clear();
+        this.subscriptions.pattern.clear();
+      }
+    }
   }
 
   private notifyPush(value: RespValue): void {
@@ -668,7 +744,9 @@ function createRedisSocket(options: RedisProtocolClientOptions): RedisSocket {
     return createConnection(address);
   }
   const tlsOptions = typeof options.tls === 'boolean' ? {} : options.tls;
-  return connectTls({ ...tlsOptions, ...address });
+  // Node.js sends no SNI unless a server name is given, and SNI cannot carry an IP address.
+  const servername = 'host' in address && isIP(address.host) === 0 ? { servername: address.host } : {};
+  return connectTls({ ...servername, ...tlsOptions, ...address });
 }
 
 function validateOptions(options: RedisProtocolClientOptions): void {
@@ -716,6 +794,7 @@ function validateOptions(options: RedisProtocolClientOptions): void {
   }
   validateTimeout(options.connectionTimeoutMs ?? defaultConnectTimeoutMs, 'connectionTimeoutMs');
   validateTimeout(options.commandTimeoutMs ?? 0, 'commandTimeoutMs');
+  validateTimeout(options.closeTimeoutMs ?? defaultCloseTimeoutMs, 'closeTimeoutMs');
   validateLimit(options.maxPendingCommands ?? defaultMaxPendingCommands, 'maxPendingCommands', 1);
   validateLimit(options.maxQueuedBytes ?? defaultMaxQueuedBytes, 'maxQueuedBytes', 1);
   validateLimit(options.maxCommandBytes ?? defaultMaxCommandBytes, 'maxCommandBytes', 1);
@@ -824,13 +903,21 @@ function getPubSubKind(value: RespValue): string | undefined {
   }
 }
 
-function isSubscriptionAck(kind: string): kind is SubscriptionProgress['acknowledgement'] {
-  return kind === 'subscribe'
-    || kind === 'psubscribe'
-    || kind === 'ssubscribe'
-    || kind === 'unsubscribe'
-    || kind === 'punsubscribe'
-    || kind === 'sunsubscribe';
+function isSubscriptionAck(kind: string): kind is SubscriptionAck {
+  return Object.hasOwn(subscriptionAcks, kind);
+}
+
+function isErrorReply(value: RespValue): value is RespSimpleError | RespBulkError {
+  return value.kind === 'simple-error' || value.kind === 'bulk-error';
+}
+
+function readSubscriptionName(value: RespValue): string | undefined {
+  if (value.kind !== 'push' && value.kind !== 'array') {
+    return undefined;
+  }
+  const name = value.items[1];
+  // Channel names are arbitrary bytes; latin1 keeps distinct names distinct.
+  return name?.kind === 'bulk-string' || name?.kind === 'simple-string' ? name.value.toString('latin1') : undefined;
 }
 
 function readSubscriptionCount(value: RespValue): number | undefined {
@@ -906,7 +993,9 @@ function waitForSocketClose(socket: Socket): Promise<void> {
   if (socket.closed) {
     return Promise.resolve();
   }
-  return once(socket, 'close').then(() => undefined);
+  return new Promise((resolve) => {
+    socket.once('close', () => resolve());
+  });
 }
 
 function readHelloProtocolVersion(value: RespValue): RespProtocolVersion {

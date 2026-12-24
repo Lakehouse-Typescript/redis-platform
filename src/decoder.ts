@@ -320,7 +320,11 @@ export class RespDecoder {
     return this.queue.bufferedBytes;
   }
 
-  push(chunk: Uint8Array): RespValue[] {
+  /**
+   * Decodes a chunk and appends every completed value to `output`. Values that
+   * precede a protocol error stay in `output` when this method throws.
+   */
+  push(chunk: Uint8Array, output: RespValue[] = []): RespValue[] {
     if (this.finished) {
       throw new Error('Cannot add data after the RESP decoder has been finished');
     }
@@ -328,7 +332,6 @@ export class RespDecoder {
       throw new Error('Cannot add data after the RESP decoder has failed');
     }
     try {
-      const values: RespValue[] = [];
       const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       let offset = 0;
       do {
@@ -341,9 +344,9 @@ export class RespDecoder {
           this.queue.append(input.subarray(offset, end));
           offset = end;
         }
-        this.parseAvailable(values);
+        this.parseAvailable(output);
       } while (offset < input.length);
-      return values;
+      return output;
     } catch (cause) {
       this.failed = true;
       throw cause;

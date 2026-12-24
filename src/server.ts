@@ -1,6 +1,6 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { createServer as createTlsServer } from 'node:tls';
-import { RedisCommandError, RespProtocolError } from './errors.js';
+import { RedisCommandError, RespProtocolError, RespUnexpectedEofError } from './errors.js';
 import { RespDecoder } from './decoder.js';
 import { encodeRespValue } from './encoder.js';
 import { noReply } from './types.js';
@@ -22,15 +22,18 @@ import type {
   RespMapEntry,
   RespProtocolVersion,
   RespPush,
+  RespSimpleError,
   RespValue,
 } from './types.js';
 
 const defaultPort = 6379;
 const defaultMaxConnections = 10_000;
 const defaultMaxPendingCommands = 10_000;
+const defaultMaxQueuedBytes = 64 * 1024 * 1024;
 const defaultMaxResponseBytes = 512 * 1024 * 1024 + 1024 * 1024;
 const maxBufferedReplies = 256;
 const maxBufferedReplyBytes = 64 * 1024;
+const lingerMs = 1_000;
 
 interface MutableSession {
   id: number;
@@ -52,7 +55,10 @@ interface ActiveClient {
   readonly decoder: RespDecoder;
   readonly requests: (QueuedRequest | undefined)[];
   requestIndex: number;
+  /** Input bytes decoded since the request queue was last empty. */
+  queuedBytes: number;
   pendingInput: Buffer | undefined;
+  inputError: RespProtocolError | undefined;
   readonly reportedErrors: WeakSet<Error>;
   readonly replyBuffers: Buffer[];
   replyBytes: number;
@@ -81,6 +87,7 @@ function queuedRequests(client: ActiveClient): number {
 function clearRequests(client: ActiveClient): void {
   client.requests.length = 0;
   client.requestIndex = 0;
+  client.queuedBytes = 0;
 }
 
 function clearReplies(client: ActiveClient): void {
@@ -116,9 +123,12 @@ interface ParsedHello {
 export class RedisProtocolServer {
   private readonly server: Server;
   private readonly clients = new Set<ActiveClient>();
+  /** Every open connection, including TLS handshakes and rejected clients. */
+  private readonly sockets = new Set<Socket>();
   private readonly closeHooks = new Set<Promise<void>>();
   private readonly maxConnections: number;
   private readonly maxPendingCommands: number;
+  private readonly maxQueuedBytes: number;
   private readonly maxResponseBytes: number;
   private closed = false;
   private nextClientId = 1;
@@ -129,12 +139,24 @@ export class RedisProtocolServer {
     validateOptions(options);
     this.maxConnections = options.maxConnections ?? defaultMaxConnections;
     this.maxPendingCommands = options.maxPendingCommands ?? defaultMaxPendingCommands;
+    this.maxQueuedBytes = options.maxQueuedBytes ?? defaultMaxQueuedBytes;
     this.maxResponseBytes = options.maxResponseBytes ?? defaultMaxResponseBytes;
     const accept = (socket: Socket): void => this.accept(socket);
     this.server = options.tls === undefined
       ? createServer({ allowHalfOpen: true }, accept)
       : createTlsServer({ ...options.tls, allowHalfOpen: true }, accept);
     this.server.on('error', (error) => this.reportError(error));
+    this.server.on('connection', (socket: Socket) => {
+      if (this.closed) {
+        socket.destroy();
+        return;
+      }
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
+    });
+    this.server.on('tlsClientError', (error: Error) => {
+      if (!this.closed) this.reportError(error);
+    });
   }
 
   address(): AddressInfo | string | null {
@@ -176,6 +198,9 @@ export class RedisProtocolServer {
     this.closed = true;
     for (const client of this.clients) {
       this.stopClient(client, undefined, new Error('Redis protocol server is closing'));
+    }
+    for (const socket of this.sockets) {
+      socket.destroy();
     }
     this.closePromise = this.closeServer();
     return this.closePromise;
@@ -221,8 +246,10 @@ export class RedisProtocolServer {
       return;
     }
     if (this.clients.size >= this.maxConnections) {
-      const error = encodeRespValue(simpleError('ERR max number of clients reached'), { protocolVersion: 2 });
-      socket.end(error);
+      // The peer may reset the connection; without a listener that would be an uncaught error.
+      socket.on('error', () => undefined);
+      socket.write(encodeRespValue(simpleError('ERR max number of clients reached'), { protocolVersion: 2 }));
+      finishSocket(socket);
       return;
     }
     socket.setNoDelay(true);
@@ -239,7 +266,9 @@ export class RedisProtocolServer {
       decoder: new RespDecoder({ ...this.options.decoderOptions, protocolVersion: 3, allowEmptyLines: true }),
       requests: [],
       requestIndex: 0,
+      queuedBytes: 0,
       pendingInput: undefined,
+      inputError: undefined,
       reportedErrors: new WeakSet(),
       replyBuffers: [],
       replyBytes: 0,
@@ -276,7 +305,7 @@ export class RedisProtocolServer {
   }
 
   private receive(client: ActiveClient, chunk: Buffer): void {
-    if (client.closed || client.stopping || client.closingAfterReply) {
+    if (client.closed || client.stopping || client.closingAfterReply || client.inputError !== undefined) {
       return;
     }
     try {
@@ -295,8 +324,22 @@ export class RedisProtocolServer {
   }
 
   private pumpInput(client: ActiveClient): void {
+    if (client.inputError !== undefined) return;
+    try {
+      this.decodeInput(client);
+    } catch (cause) {
+      if (!(cause instanceof RespProtocolError)) throw cause;
+      // Commands decoded before the error still run; processQueue then reports it to the peer.
+      client.inputError = cause;
+      client.pendingInput = undefined;
+      this.reportClientError(client, cause);
+    }
+  }
+
+  private decodeInput(client: ActiveClient): void {
+    const decoded: RespValue[] = [];
     while (client.pendingInput !== undefined) {
-      const capacity = this.maxPendingCommands - queuedRequests(client) - Number(client.currentAbort !== undefined);
+      const capacity = this.inputCapacity(client);
       if (capacity <= 0) return;
 
       // A top-level RESP value consumes at least one new byte. Limiting the
@@ -304,16 +347,28 @@ export class RedisProtocolServer {
       const size = Math.min(capacity, client.pendingInput.length);
       const input = client.pendingInput.subarray(0, size);
       client.pendingInput = size === client.pendingInput.length ? undefined : client.pendingInput.subarray(size);
-      for (const value of client.decoder.push(input)) client.requests.push({ value });
+      client.queuedBytes += size;
+      try {
+        client.decoder.push(input, decoded);
+      } finally {
+        for (const value of decoded) client.requests.push({ value });
+        decoded.length = 0;
+      }
     }
 
     if (client.inputEnded && !client.decoderFinished) {
       client.decoder.finish();
       client.decoderFinished = true;
     }
-    if (!client.inputEnded && queuedRequests(client) + Number(client.currentAbort !== undefined) < this.maxPendingCommands) {
+    if (!client.inputEnded && this.inputCapacity(client) > 0) {
       client.socket.resume();
     }
+  }
+
+  private inputCapacity(client: ActiveClient): number {
+    const queued = queuedRequests(client);
+    if (queued > 0 && client.queuedBytes >= this.maxQueuedBytes) return 0;
+    return this.maxPendingCommands - queued - Number(client.currentAbort !== undefined);
   }
 
   private endInput(client: ActiveClient): void {
@@ -416,15 +471,20 @@ export class RedisProtocolServer {
           clearRequests(client);
           client.pendingInput = undefined;
           await this.flushReplies(client);
-          client.socket.end();
+          finishSocket(client.socket);
           return;
         }
         this.pumpInput(client);
       }
       if (!client.closed && !client.stopping) {
         await this.flushReplies(client);
-        if (client.inputEnded && client.decoderFinished) {
-          client.socket.end();
+        // More input can arrive during the flush; the finally block handles it.
+        if (!client.closed && !client.stopping && queuedRequests(client) === 0) {
+          if (client.inputError !== undefined) {
+            await this.rejectInput(client, client.inputError);
+          } else if (client.inputEnded && client.decoderFinished) {
+            client.socket.end();
+          }
         }
       }
     } finally {
@@ -433,6 +493,16 @@ export class RedisProtocolServer {
         this.process(client);
       }
     }
+  }
+
+  private async rejectInput(client: ActiveClient, error: RespProtocolError): Promise<void> {
+    client.closingAfterReply = true;
+    if (!(error instanceof RespUnexpectedEofError)) {
+      const message = Buffer.from(`ERR Protocol error: ${error.message}`, 'utf8');
+      await this.writeValue(client, simpleError(safeSimpleError(message)));
+      await this.flushReplies(client);
+    }
+    finishSocket(client.socket);
   }
 
   private async executeRequest(
@@ -522,8 +592,8 @@ export class RedisProtocolServer {
 
   private async handleHello(client: ActiveClient, args: readonly Buffer[]): Promise<RespCommandResponse> {
     const hello = parseHello(args, client.session.protocolVersion);
-    if (hello === undefined) {
-      return simpleError('ERR syntax error');
+    if ('kind' in hello) {
+      return hello;
     }
     const maximumVersion = this.options.protocolVersion ?? 3;
     if (hello.protocolVersion > maximumVersion) {
@@ -575,7 +645,15 @@ export class RedisProtocolServer {
       password,
       session: sessionView(client.session),
     };
-    const accepted = await authenticate(request);
+    let accepted: boolean;
+    try {
+      accepted = await authenticate(request);
+    } catch (cause) {
+      if (cause instanceof RedisCommandError) throw cause;
+      // The peer is not trusted yet, so keep the details for onError.
+      this.reportClientError(client, toError(cause));
+      throw new RedisCommandError('ERR authentication failed because of an internal error');
+    }
     if (accepted) {
       client.session.authenticated = true;
     }
@@ -770,13 +848,16 @@ function isCommandResponse(value: unknown): value is RespCommandResponse {
   return false;
 }
 
-function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion): ParsedHello | undefined {
+function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion): ParsedHello | RespSimpleError {
   if (args.length === 0) {
     return { protocolVersion: currentVersion };
   }
   const versionText = asciiText(args[0]!);
+  if (versionText === undefined || !/^-?[0-9]+$/.test(versionText)) {
+    return simpleError('ERR Protocol version is not an integer or out of range');
+  }
   if (versionText !== '2' && versionText !== '3') {
-    return undefined;
+    return simpleError('NOPROTO unsupported protocol version');
   }
   let username: string | undefined;
   let password: Buffer | undefined;
@@ -795,7 +876,7 @@ function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion
       index += 2;
       continue;
     }
-    return undefined;
+    return simpleError('ERR syntax error');
   }
   return {
     protocolVersion: Number(versionText) as RespProtocolVersion,
@@ -968,6 +1049,17 @@ function commandErrorValue(cause: unknown): RespCommandResponse {
   return simpleError(safeSimpleError(Buffer.from(`ERR ${message}`, 'utf8')));
 }
 
+/**
+ * Sends the end of the stream and discards further input. Destroying a socket
+ * that holds unread input resets the connection, which can lose the last reply.
+ */
+function finishSocket(socket: Socket): void {
+  socket.resume();
+  socket.end();
+  const timer = setTimeout(() => socket.destroy(), lingerMs);
+  socket.once('close', () => clearTimeout(timer));
+}
+
 function writeSocket(socket: Socket, bytes: Buffer): Promise<void> {
   if (socket.destroyed) {
     return Promise.reject(new Error('Client socket is closed'));
@@ -1078,6 +1170,7 @@ function validateOptions(options: RedisProtocolServerOptions): void {
   }
   validateLimit(options.maxConnections ?? defaultMaxConnections, 'maxConnections', 1);
   validateLimit(options.maxPendingCommands ?? defaultMaxPendingCommands, 'maxPendingCommands', 1);
+  validateLimit(options.maxQueuedBytes ?? defaultMaxQueuedBytes, 'maxQueuedBytes', 1);
   validateLimit(options.maxResponseBytes ?? defaultMaxResponseBytes, 'maxResponseBytes', 6);
   new RespDecoder({ ...options.decoderOptions, protocolVersion: 3 });
 }

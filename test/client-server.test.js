@@ -394,7 +394,7 @@ test('client close blocks new commands and completes once the socket closes', as
   }
 });
 
-test('server replies to queued commands after the client half-closes', async () => {
+test('client close waits for replies to commands in flight', async () => {
   const { server, port } = await startServer({
     execute: async () => {
       await new Promise((resolve) => setTimeout(resolve, 30));

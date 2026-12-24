@@ -167,6 +167,8 @@ export interface RedisProtocolClientOptions {
   readonly tls?: boolean | ConnectionOptions;
   readonly connectionTimeoutMs?: number;
   readonly commandTimeoutMs?: number;
+  /** Limit on how long `close()` waits for outstanding replies and the peer; `0` waits indefinitely. */
+  readonly closeTimeoutMs?: number;
   readonly maxPendingCommands?: number;
   readonly maxQueuedBytes?: number;
   readonly maxCommandBytes?: number;
@@ -213,6 +215,8 @@ export interface RedisProtocolServerOptions {
   readonly tls?: TlsOptions;
   readonly maxConnections?: number;
   readonly maxPendingCommands?: number;
+  /** Stop reading from a client while its waiting commands were decoded from at least this many bytes. */
+  readonly maxQueuedBytes?: number;
   readonly decoderOptions?: RespDecoderOptions;
   readonly maxResponseBytes?: number;
   readonly authenticate?: (request: RedisAuthenticationRequest) => boolean | Promise<boolean>;

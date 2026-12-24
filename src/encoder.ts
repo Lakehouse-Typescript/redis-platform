@@ -57,60 +57,58 @@ export function encodeCommand(args: readonly RespCommandArgument[], options: Res
   validateAggregateCount(args.length, maxAggregateElements);
   const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes;
   validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
-  assertCommandFits(args, maxOutputBytes);
-  const items = args.map((argument) => {
-    if (typeof argument === 'string') {
-      return Buffer.from(argument, 'utf8');
-    }
-    if (typeof argument === 'number') {
-      if (!Number.isFinite(argument)) {
-        throw new TypeError('Redis command number arguments must be finite');
-      }
-      return Buffer.from(String(argument), 'ascii');
-    }
-    if (typeof argument === 'bigint') {
-      return Buffer.from(String(argument), 'ascii');
-    }
-    return Buffer.isBuffer(argument) ? argument : Buffer.from(argument);
-  });
-  const output = new BufferCollector(maxOutputBytes);
-  output.append(`*${items.length}\r\n`);
-  for (const item of items) {
-    output.append(`$${item.length}\r\n`);
-    output.append(item);
-    output.append('\r\n');
+
+  const items: (string | Uint8Array)[] = [];
+  const headers: string[] = [];
+  const prefix = `*${args.length}\r\n`;
+  let length = prefix.length;
+  assertCommandFits(length, maxOutputBytes);
+  for (const argument of args) {
+    const item = commandItem(argument);
+    const payloadBytes = typeof item === 'string' ? Buffer.byteLength(item, 'utf8') : item.byteLength;
+    const header = `$${payloadBytes}\r\n`;
+    length += header.length + payloadBytes + 2;
+    assertCommandFits(length, maxOutputBytes);
+    items.push(item);
+    headers.push(header);
   }
-  return output.toBuffer();
+
+  const output = Buffer.allocUnsafe(length);
+  let offset = output.write(prefix, 0, 'latin1');
+  for (const [index, item] of items.entries()) {
+    offset += output.write(headers[index]!, offset, 'latin1');
+    if (typeof item === 'string') {
+      offset += output.write(item, offset, 'utf8');
+    } else {
+      output.set(item, offset);
+      offset += item.byteLength;
+    }
+    output[offset] = 0x0d;
+    output[offset + 1] = 0x0a;
+    offset += 2;
+  }
+  return output;
 }
 
-function assertCommandFits(args: readonly RespCommandArgument[], maximumBytes: number): void {
-  let encodedBytes = Buffer.byteLength(`*${args.length}\r\n`, 'ascii');
-  if (encodedBytes > maximumBytes) {
-    throw new RespProtocolError(`Encoded RESP command exceeds the ${maximumBytes}-byte output limit`);
+function commandItem(argument: RespCommandArgument): string | Uint8Array {
+  if (typeof argument === 'string' || argument instanceof Uint8Array) {
+    return argument;
   }
-  for (const argument of args) {
-    let payloadBytes: number;
-    if (typeof argument === 'string') {
-      payloadBytes = Buffer.byteLength(argument, 'utf8');
-    } else if (typeof argument === 'number') {
-      if (!Number.isFinite(argument)) {
-        throw new TypeError('Redis command number arguments must be finite');
-      }
-      payloadBytes = String(argument).length;
-    } else if (typeof argument === 'bigint') {
-      payloadBytes = String(argument).length;
-    } else if (argument instanceof Uint8Array) {
-      payloadBytes = argument.byteLength;
-    } else {
-      throw new TypeError('Redis command arguments must be strings, numbers, bigints, or byte arrays');
+  if (typeof argument === 'number') {
+    if (!Number.isFinite(argument)) {
+      throw new TypeError('Redis command number arguments must be finite');
     }
+    return String(argument);
+  }
+  if (typeof argument === 'bigint') {
+    return String(argument);
+  }
+  throw new TypeError('Redis command arguments must be strings, numbers, bigints, or byte arrays');
+}
 
-    const headerBytes = Buffer.byteLength(`$${payloadBytes}\r\n`, 'ascii');
-    const remainingBytes = maximumBytes - encodedBytes;
-    if (headerBytes > remainingBytes || payloadBytes > remainingBytes - headerBytes - 2) {
-      throw new RespProtocolError(`Encoded RESP command exceeds the ${maximumBytes}-byte output limit`);
-    }
-    encodedBytes += headerBytes + payloadBytes + 2;
+function assertCommandFits(length: number, maximumBytes: number): void {
+  if (length > maximumBytes) {
+    throw new RespProtocolError(`Encoded RESP command exceeds the ${maximumBytes}-byte output limit`);
   }
 }
 
