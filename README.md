@@ -4,7 +4,7 @@ Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
 
 `redis-platform` is a TypeScript RESP2 and RESP3 toolkit for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
 
-[Quick start](#codec) · [Development](#development) · [License](LICENSE)
+[Quick start](#codec) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
 
 
 ## Install
