@@ -140,6 +140,14 @@ Client and server options expose connection timeouts, command queue sizes, frame
 
 The RESP wire types and handshake follow the [Redis serialization protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/).
 
+## Handle fragmented replies
+
+`new RespDecoder({ maxBulkStringBytes: 4 })` accepts a four-byte bulk string
+even when each byte arrives separately. A streamed string uses one budget
+across all chunks. A declared fifth byte raises `RespProtocolError` as soon
+as its length is known. Close that connection and create a fresh decoder for
+the next connection. Both `push` and `finish` reject after a protocol failure.
+
 ## Development
 
 Build and check the package from a local checkout.

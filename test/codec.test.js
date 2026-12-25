@@ -227,3 +227,24 @@ test('command encoder measures multi-byte, byte array, and numeric arguments', (
   assert.throws(() => encodeCommand(args, { maxOutputBytes: encoded.length - 1 }), RespProtocolError);
   assert.throws(() => encodeCommand(['SET', undefined]), TypeError);
 });
+
+test('bulk limits hold across every split and a failed decoder stays closed', () => {
+  for (const wire of ['$4\r\nabcd\r\n', '$?\r\n;2\r\nab\r\n;2\r\ncd\r\n;0\r\n']) {
+    const bytes = Buffer.from(wire);
+    for (let i = 0; i <= bytes.length; i++) {
+      const decoder = new RespDecoder({ maxBulkStringBytes: 4 });
+      const values = [...decoder.push(bytes.subarray(0, i)), ...decoder.push(bytes.subarray(i))];
+      assert.deepEqual(values, [wire.startsWith('$?')
+        ? streamedBulkString([Buffer.from('ab'), Buffer.from('cd')])
+        : bulkString('abcd')]);
+      decoder.finish();
+      const smaller = new RespDecoder({ maxBulkStringBytes: 3 });
+      assert.throws(() => {
+        smaller.push(bytes.subarray(0, i));
+        smaller.push(bytes.subarray(i));
+      }, RespProtocolError);
+      assert.throws(() => smaller.push(Buffer.from('+OK\r\n')), /failed/);
+      assert.throws(() => smaller.finish(), /failed/);
+    }
+  }
+});
