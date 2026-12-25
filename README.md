@@ -148,6 +148,13 @@ across all chunks. A declared fifth byte raises `RespProtocolError` as soon
 as its length is known. Close that connection and create a fresh decoder for
 the next connection. Both `push` and `finish` reject after a protocol failure.
 
+## Build RESP values
+
+Use `import * as values from 'redis-platform/values'` or
+`import { values } from 'redis-platform'`. For example,
+`values.array([values.bulkString('count'), values.integer(2)])` constructs
+a typed response while keeping names such as `values.map` scoped to RESP.
+
 ## Development
 
 Build and check the package from a local checkout.

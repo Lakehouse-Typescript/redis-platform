@@ -5,6 +5,7 @@ export { encodeCommand, encodeRespValue } from './encoder.js';
 export { RedisProtocolClient } from './client.js';
 export { createRedisProtocolServer, RedisProtocolServer } from './server.js';
 export { noReply } from './types.js';
+export * as values from './values.js';
 export {
   array,
   attribute,
