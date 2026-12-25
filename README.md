@@ -1,8 +1,10 @@
 # redis-platform
 
+Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+
 `redis-platform` is a TypeScript RESP2 and RESP3 toolkit for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
 
-[Quick start](#client) · [Development](#development) · [License](LICENSE)
+[Quick start](#codec) · [Development](#development) · [License](LICENSE)
 
 
 ## Install
@@ -13,7 +15,32 @@ npm install redis-platform
 
 The package supports Node.js 22.15 and later.
 
+## Codec
+
+Save this as `codec.mts` and run `node --experimental-strip-types codec.mts`.
+It prints the encoded HGET command and a decoded RESP3 map. All data stays
+in memory.
+
+`encodeRespValue()` and `RespDecoder` handle RESP2 and RESP3 simple values, errors, integers, bulk strings, arrays, nulls, maps, attributes, sets, pushes, verbatim strings, doubles, big numbers, and streamed encodings. Decoder and encoder options set frame, buffer, aggregate, depth, and output limits.
+
+```ts
+import { RespDecoder, encodeCommand } from 'redis-platform';
+
+const request = encodeCommand(['HGET', 'profile', 'name']);
+const decoder = new RespDecoder({ protocolVersion: 3 });
+const replies = decoder.push(Buffer.from('%1\r\n+name\r\n$4\r\nAda!\r\n'));
+console.log(request, replies);
+```
+
+`decoder.push(chunk, output)` appends decoded values to an array you provide. Values that precede a protocol error remain in that array when `push()` throws.
+
+The `values` helpers construct typed responses such as `bulkString()`, `integer()`, `map()`, `set()`, and `push()`. Integer values use `bigint`, and string payloads use `Buffer` to preserve their bytes.
+
+
 ## Client
+
+Use a disposable Redis server on `127.0.0.1:6379`. This example writes
+`hello` to the `greeting` key, reads it back, and sends a ping.
 
 `RedisProtocolClient` connects over TCP, a Unix socket, or TLS. It negotiates RESP3 by default and falls back to RESP2 when the server supports RESP2 only. Commands and pipeline replies use the `RespValue` union, which preserves binary values and RESP data types.
 
@@ -67,23 +94,6 @@ The [lost-reply example](test/uncertain-outcome.test.js) aborts a client after
 a credit is applied, reconnects, and verifies the original balance. It uses
 an in-memory receipt map for a single process. Use durable transactional
 storage for recovery across restarts.
-
-## Codec
-
-`encodeRespValue()` and `RespDecoder` handle RESP2 and RESP3 simple values, errors, integers, bulk strings, arrays, nulls, maps, attributes, sets, pushes, verbatim strings, doubles, big numbers, and streamed encodings. Decoder and encoder options set frame, buffer, aggregate, depth, and output limits.
-
-```ts
-import { RespDecoder, encodeCommand } from 'redis-platform';
-
-const request = encodeCommand(['HGET', 'profile', 'name']);
-const decoder = new RespDecoder({ protocolVersion: 3 });
-const replies = decoder.push(Buffer.from('%1\r\n+name\r\n$4\r\nAda!\r\n'));
-console.log(request, replies);
-```
-
-`decoder.push(chunk, output)` appends decoded values to an array you provide. Values that precede a protocol error remain in that array when `push()` throws.
-
-The `values` helpers construct typed responses such as `bulkString()`, `integer()`, `map()`, `set()`, and `push()`. Integer values use `bigint`, and string payloads use `Buffer` to preserve their bytes.
 
 ## Callback server
 
@@ -140,3 +150,6 @@ npm run build
 npm run typecheck
 npm test
 ```
+
+[lh-pkg]: https://www.npmjs.com/package/redis-platform
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

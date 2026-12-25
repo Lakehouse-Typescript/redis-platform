@@ -1,7 +1,7 @@
 {
   "name": "redis-platform",
   "version": "0.1.0",
-  "description": "RESP2 and RESP3 codecs, clients, and callback-driven servers for Node.js.",
+  "description": "Build Redis-compatible clients and servers in TypeScript with RESP2 and RESP3 support.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/redis-platform.git"
@@ -30,6 +30,7 @@
   },
   "files": [
     "dist/",
+    "!dist/**/*.map",
     "README.md",
     "LICENSE"
   ],
@@ -69,7 +70,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.types.json",
     "test": "npm run build && npm run typecheck && node --test",
-    "prepack": "npm run build"
+    "prepack": "npm run build -- --sourceMap false --inlineSources false"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
