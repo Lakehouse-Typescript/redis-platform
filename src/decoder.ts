@@ -1,3 +1,4 @@
+import { copyRange, isAscii } from './bytes.js';
 import { RespProtocolError, RespUnexpectedEofError } from './errors.js';
 import type {
   RespDecoderOptions,
@@ -15,6 +16,8 @@ const defaultMaxStreamedChunks = 65_536;
 const defaultMaxDepth = 128;
 const defaultMaxFrameBytes = 512 * 1024 * 1024 + 1024 * 1024;
 const defaultMaxBufferedBytes = 64 * 1024;
+/** Decimal integers of up to this many digits are always safe integers. */
+const maxSafeDigits = 15;
 const maxSignedInt64 = (1n << 63n) - 1n;
 const minSignedInt64 = -(1n << 63n);
 
@@ -117,18 +120,90 @@ class ByteQueue {
     this.size += value.length;
   }
 
-  peekByte(): number | undefined {
-    const chunk = this.chunks[this.chunkIndex];
-    return chunk === undefined ? undefined : chunk[this.firstChunkOffset];
-  }
-
   readByte(): number | undefined {
-    if (this.size === 0) {
+    const chunk = this.chunks[this.chunkIndex];
+    if (chunk === undefined) {
       return undefined;
     }
-    const value = this.peekByte();
-    this.consume(1);
+    const value = chunk[this.firstChunkOffset];
+    this.advance(chunk, 1);
     return value;
+  }
+
+  /**
+   * Reads a short decimal line that is complete in the current chunk. Returns
+   * `undefined` without consuming input for every other line, valid or not, so
+   * that `readLine()` can handle it.
+   */
+  readDecimal(allowNegative: boolean): number | undefined {
+    const chunk = this.chunks[this.chunkIndex];
+    if (chunk === undefined) {
+      return undefined;
+    }
+    const start = this.firstChunkOffset;
+    const negative = allowNegative && chunk[start] === 0x2d;
+    const firstDigit = negative ? start + 1 : start;
+    const end = Math.min(chunk.length, firstDigit + maxSafeDigits);
+    let index = firstDigit;
+    let value = 0;
+    while (index < end) {
+      const digit = chunk[index]! - 0x30;
+      if (digit < 0 || digit > 9) {
+        break;
+      }
+      value = value * 10 + digit;
+      index += 1;
+    }
+    if (index === firstDigit || index - start > this.maxLineBytes || index + 1 >= chunk.length
+      || chunk[index] !== 0x0d || chunk[index + 1] !== 0x0a) {
+      return undefined;
+    }
+    this.advance(chunk, index + 2 - start);
+    return negative ? -value : value;
+  }
+
+  /** Copies a bulk payload when it and its CRLF are complete in the current chunk. */
+  readCompletePayload(length: number): Buffer | undefined {
+    const chunk = this.chunks[this.chunkIndex];
+    if (chunk === undefined) {
+      return undefined;
+    }
+    const start = this.firstChunkOffset;
+    const end = start + length;
+    if (end + 2 > chunk.length || chunk[end] !== 0x0d || chunk[end + 1] !== 0x0a) {
+      return undefined;
+    }
+    const payload = copyRange(chunk, start, end);
+    this.advance(chunk, length + 2);
+    return payload;
+  }
+
+  /** Copies a line when it and its CRLF are complete in the current chunk. */
+  readCompleteLine(): Buffer | undefined {
+    const chunk = this.chunks[this.chunkIndex];
+    if (chunk === undefined) {
+      return undefined;
+    }
+    const start = this.firstChunkOffset;
+    const delimiter = findLineDelimiter(chunk, start);
+    if (delimiter < 0) {
+      return undefined;
+    }
+    if (delimiter - start > this.maxLineBytes) {
+      throw new RespProtocolError(`RESP payload exceeds the ${this.maxLineBytes}-byte limit`);
+    }
+    if (chunk[delimiter] === 0x0a) {
+      throw new RespProtocolError('RESP lines must end with CRLF, not LF');
+    }
+    if (delimiter + 1 === chunk.length) {
+      return undefined;
+    }
+    if (chunk[delimiter + 1] !== 0x0a) {
+      throw new RespProtocolError('RESP lines must end with CRLF');
+    }
+    const line = copyRange(chunk, start, delimiter);
+    this.advance(chunk, delimiter + 2 - start);
+    return line;
   }
 
   readAvailable(maximumBytes: number): Buffer | undefined {
@@ -180,25 +255,10 @@ class ByteQueue {
 
   readLine(): Buffer | undefined {
     if (!this.lineSawCarriageReturn && (this.activeLine?.length ?? 0) === 0) {
-      const chunk = this.chunks[this.chunkIndex];
-      if (chunk !== undefined) {
-        const start = this.firstChunkOffset;
-        const carriageReturn = chunk.indexOf(0x0d, start);
-        const newline = chunk.indexOf(0x0a, start);
-        const delimiter = carriageReturn < 0 ? newline : newline < 0 ? carriageReturn : Math.min(carriageReturn, newline);
-        if (delimiter >= 0 && delimiter - start > this.maxLineBytes) {
-          throw new RespProtocolError(`RESP payload exceeds the ${this.maxLineBytes}-byte limit`);
-        }
-        if (newline >= 0 && (carriageReturn < 0 || newline < carriageReturn)) {
-          throw new RespProtocolError('RESP lines must end with CRLF, not LF');
-        }
-        if (carriageReturn >= 0 && carriageReturn + 1 < chunk.length) {
-          if (chunk[carriageReturn + 1] !== 0x0a) throw new RespProtocolError('RESP lines must end with CRLF');
-          const line = Buffer.from(chunk.subarray(start, carriageReturn));
-          this.consume(carriageReturn - start + 2);
-          this.activeLine = undefined;
-          return line;
-        }
+      const line = this.readCompleteLine();
+      if (line !== undefined) {
+        this.activeLine = undefined;
+        return line;
       }
     }
     this.activeLine ??= new BufferAccumulator(this.maxLineBytes);
@@ -239,21 +299,27 @@ class ByteQueue {
       }
       const available = chunk.length - this.firstChunkOffset;
       const count = Math.min(available, remaining);
-      this.firstChunkOffset += count;
-      this.size -= count;
-      this.totalConsumed += count;
+      this.advance(chunk, count);
       remaining -= count;
-      if (this.firstChunkOffset === chunk.length) {
-        this.chunks[this.chunkIndex++] = undefined;
-        this.firstChunkOffset = 0;
-        if (this.chunkIndex === this.chunks.length) {
-          this.chunks.length = 0;
-          this.chunkIndex = 0;
-        } else if (this.chunkIndex >= 1024 && this.chunkIndex * 2 >= this.chunks.length) {
-          this.chunks.splice(0, this.chunkIndex);
-          this.chunkIndex = 0;
-        }
-      }
+    }
+  }
+
+  /** Consumes bytes that are known to be in the current chunk. */
+  private advance(chunk: Buffer, count: number): void {
+    this.firstChunkOffset += count;
+    this.size -= count;
+    this.totalConsumed += count;
+    if (this.firstChunkOffset !== chunk.length) {
+      return;
+    }
+    this.chunks[this.chunkIndex++] = undefined;
+    this.firstChunkOffset = 0;
+    if (this.chunkIndex === this.chunks.length) {
+      this.chunks.length = 0;
+      this.chunkIndex = 0;
+    } else if (this.chunkIndex >= 1024 && this.chunkIndex * 2 >= this.chunks.length) {
+      this.chunks.splice(0, this.chunkIndex);
+      this.chunkIndex = 0;
     }
   }
 }
@@ -341,7 +407,7 @@ export class RespDecoder {
             throw new RespProtocolError(`Buffered RESP input exceeds the ${this.limits.maxBufferedBytes}-byte limit`);
           }
           const end = offset + Math.min(availableCapacity, input.length - offset);
-          this.queue.append(input.subarray(offset, end));
+          this.queue.append(offset === 0 && end === input.length ? input : input.subarray(offset, end));
           offset = end;
         }
         this.parseAvailable(output);
@@ -391,7 +457,11 @@ export class RespDecoder {
             continue;
           }
         }
-        this.pending = createPending(prefix, this.stack, this.limits.protocolVersion);
+        if (this.readComplete(prefix, output)) {
+          this.assertFrameLimit();
+          continue;
+        }
+        this.pending ??= createPending(prefix, this.stack, this.limits.protocolVersion);
       }
 
       const result = this.readPending(output);
@@ -399,6 +469,73 @@ export class RespDecoder {
       if (result === NEED_MORE) {
         return;
       }
+    }
+  }
+
+  /**
+   * Decodes the common value types directly when the current chunk holds the
+   * whole header line. Returns `false` for anything else, which then goes
+   * through the resumable `pending` states.
+   */
+  private readComplete(prefix: number, output: RespValue[]): boolean {
+    switch (prefix) {
+      case 0x24: {
+        const length = this.queue.readDecimal(false);
+        if (length === undefined) {
+          return false;
+        }
+        this.assertBulkLength(length);
+        const value = this.queue.readCompletePayload(length);
+        if (value === undefined) {
+          this.pending = {
+            kind: 'bulk',
+            prefix: '$',
+            phase: 'payload',
+            length,
+            received: 0,
+            payload: new BufferAccumulator(length),
+          };
+          return false;
+        }
+        this.emit({ kind: 'bulk-string', value }, output);
+        return true;
+      }
+      case 0x2a: {
+        const count = this.queue.readDecimal(false);
+        if (count === undefined) {
+          return false;
+        }
+        this.beginAggregate('array', count, output);
+        return true;
+      }
+      case 0x25:
+      case 0x7e: {
+        const count = this.limits.protocolVersion === 3 ? this.queue.readDecimal(false) : undefined;
+        if (count === undefined) {
+          return false;
+        }
+        this.beginAggregate(prefix === 0x25 ? 'map' : 'set', count, output);
+        return true;
+      }
+      case 0x3a: {
+        const value = this.queue.readDecimal(true);
+        if (value === undefined) {
+          return false;
+        }
+        this.emit({ kind: 'integer', value: BigInt(value) }, output);
+        return true;
+      }
+      case 0x2b:
+      case 0x2d: {
+        const value = this.queue.readCompleteLine();
+        if (value === undefined) {
+          return false;
+        }
+        this.emit({ kind: prefix === 0x2b ? 'simple-string' : 'simple-error', value }, output);
+        return true;
+      }
+      default:
+        return false;
     }
   }
 
@@ -478,10 +615,7 @@ export class RespDecoder {
         this.emit({ kind: 'null-bulk-string' }, output);
         return NO_VALUE;
       }
-      if (length > this.limits.maxBulkStringBytes) {
-        throw new RespProtocolError(`RESP bulk string exceeds the ${this.limits.maxBulkStringBytes}-byte limit`);
-      }
-      this.ensureFrameCanContain(length + 2);
+      this.assertBulkLength(length);
       pending.phase = 'payload';
       pending.length = length;
       pending.received = 0;
@@ -620,6 +754,10 @@ export class RespDecoder {
       this.emit({ kind: 'null-array' }, output);
       return;
     }
+    this.beginAggregate(kind, count, output);
+  }
+
+  private beginAggregate(kind: AggregateFrame['kind'], count: number, output: RespValue[]): void {
     if (count > this.limits.maxAggregateElements) {
       throw new RespProtocolError(`RESP aggregate exceeds the ${this.limits.maxAggregateElements}-element limit`);
     }
@@ -685,6 +823,13 @@ export class RespDecoder {
     }
   }
 
+  private assertBulkLength(length: number): void {
+    if (length > this.limits.maxBulkStringBytes) {
+      throw new RespProtocolError(`RESP bulk string exceeds the ${this.limits.maxBulkStringBytes}-byte limit`);
+    }
+    this.ensureFrameCanContain(length + 2);
+  }
+
   private assertFrameLimit(): void {
     if (this.queue.totalConsumed - this.frameStart > this.limits.maxFrameBytes) {
       throw new RespProtocolError(`RESP frame exceeds the ${this.limits.maxFrameBytes}-byte limit`);
@@ -715,6 +860,24 @@ export function decodeRespValue(buffer: Uint8Array, options: RespDecoderOptions 
     throw new RespUnexpectedEofError();
   }
   return value;
+}
+
+/** Returns the index of the first CR or LF, or -1 when the chunk has neither. */
+function findLineDelimiter(chunk: Buffer, start: number): number {
+  // Most lines are a few bytes long, so look nearby before calling into native code.
+  const nearby = Math.min(chunk.length, start + 32);
+  for (let index = start; index < nearby; index += 1) {
+    const byte = chunk[index];
+    if (byte === 0x0d || byte === 0x0a) {
+      return index;
+    }
+  }
+  const carriageReturn = chunk.indexOf(0x0d, nearby);
+  const newline = chunk.indexOf(0x0a, nearby);
+  if (carriageReturn < 0 || newline < 0) {
+    return Math.max(carriageReturn, newline);
+  }
+  return Math.min(carriageReturn, newline);
 }
 
 function createPending(prefix: number, stack: readonly AggregateFrame[], protocolVersion: RespProtocolVersion): PendingValue {
@@ -842,10 +1005,8 @@ function validateBigNumber(value: string): string {
 }
 
 function readAscii(value: Buffer, name: string): string {
-  for (const byte of value) {
-    if (byte > 0x7f) {
-      throw new RespProtocolError(`RESP ${name} must contain ASCII bytes only`);
-    }
+  if (!isAscii(value)) {
+    throw new RespProtocolError(`RESP ${name} must contain ASCII bytes only`);
   }
   return value.toString('ascii');
 }

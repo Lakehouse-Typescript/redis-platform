@@ -1,3 +1,5 @@
+import { hasLineBreak, writeAscii, writeBytes } from './bytes.js';
+import { defaultMaxAggregateElements, measureCommand, validateAggregateCount, writeCommand } from './command-encoding.js';
 import { RespProtocolError } from './errors.js';
 import type {
   RespCommandArgument,
@@ -8,28 +10,50 @@ import type {
 } from './types.js';
 
 const defaultMaxDepth = 128;
-const defaultMaxAggregateElements = 1_000_000;
 const defaultMaxOutputBytes = 512 * 1024 * 1024 + 1024 * 1024;
 const int64Min = -(1n << 63n);
 const int64Max = (1n << 63n) - 1n;
 
-class BufferCollector {
-  private readonly chunks: Buffer[] = [];
+/** Runs of protocol text are joined up to this length before they are stored. */
+const maxTextRun = 4096;
+
+class OutputCollector {
+  private readonly parts: (Buffer | string)[] = [];
+  private text = '';
   private length = 0;
 
   constructor(private readonly maxBytes: number) {}
 
+  /** Adds payload bytes, or protocol text made only of ASCII characters. */
   append(chunk: Buffer | string): void {
-    const buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'ascii') : chunk;
-    if (buffer.length > this.maxBytes - this.length) {
+    if (chunk.length > this.maxBytes - this.length) {
       throw new RespProtocolError(`Encoded RESP value exceeds the ${this.maxBytes}-byte output limit`);
     }
-    this.chunks.push(buffer);
-    this.length += buffer.length;
+    this.length += chunk.length;
+    if (typeof chunk === 'string') {
+      this.text += chunk;
+      if (this.text.length >= maxTextRun) this.storeText();
+      return;
+    }
+    this.storeText();
+    this.parts.push(chunk);
   }
 
   toBuffer(): Buffer {
-    return Buffer.concat(this.chunks, this.length);
+    this.storeText();
+    const output = Buffer.allocUnsafe(this.length);
+    let offset = 0;
+    for (const part of this.parts) {
+      offset = typeof part === 'string' ? writeAscii(output, offset, part) : writeBytes(output, offset, part);
+    }
+    return output;
+  }
+
+  private storeText(): void {
+    if (this.text !== '') {
+      this.parts.push(this.text);
+      this.text = '';
+    }
   }
 }
 
@@ -43,7 +67,7 @@ export function encodeRespValue(value: RespValue, options: RespEncoderOptions = 
   validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
   validateProtocolVersion(protocolVersion);
 
-  const output = new BufferCollector(maxOutputBytes);
+  const output = new OutputCollector(maxOutputBytes);
   writeValue(value, output, protocolVersion, maxDepth, maxAggregateElements, 0, true);
   return output.toBuffer();
 }
@@ -54,67 +78,18 @@ export function encodeCommand(args: readonly RespCommandArgument[], options: Res
   }
   const maxAggregateElements = options.maxAggregateElements ?? defaultMaxAggregateElements;
   validateLimit(maxAggregateElements, 'maxAggregateElements', 0);
-  validateAggregateCount(args.length, maxAggregateElements);
   const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes;
   validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
 
-  const items: (string | Uint8Array)[] = [];
-  const headers: string[] = [];
-  const prefix = `*${args.length}\r\n`;
-  let length = prefix.length;
-  assertCommandFits(length, maxOutputBytes);
-  for (const argument of args) {
-    const item = commandItem(argument);
-    const payloadBytes = typeof item === 'string' ? Buffer.byteLength(item, 'utf8') : item.byteLength;
-    const header = `$${payloadBytes}\r\n`;
-    length += header.length + payloadBytes + 2;
-    assertCommandFits(length, maxOutputBytes);
-    items.push(item);
-    headers.push(header);
-  }
-
-  const output = Buffer.allocUnsafe(length);
-  let offset = output.write(prefix, 0, 'latin1');
-  for (const [index, item] of items.entries()) {
-    offset += output.write(headers[index]!, offset, 'latin1');
-    if (typeof item === 'string') {
-      offset += output.write(item, offset, 'utf8');
-    } else {
-      output.set(item, offset);
-      offset += item.byteLength;
-    }
-    output[offset] = 0x0d;
-    output[offset + 1] = 0x0a;
-    offset += 2;
-  }
+  const command = measureCommand(args, maxOutputBytes, maxAggregateElements);
+  const output = Buffer.allocUnsafe(command.length);
+  writeCommand(command, output, 0);
   return output;
-}
-
-function commandItem(argument: RespCommandArgument): string | Uint8Array {
-  if (typeof argument === 'string' || argument instanceof Uint8Array) {
-    return argument;
-  }
-  if (typeof argument === 'number') {
-    if (!Number.isFinite(argument)) {
-      throw new TypeError('Redis command number arguments must be finite');
-    }
-    return String(argument);
-  }
-  if (typeof argument === 'bigint') {
-    return String(argument);
-  }
-  throw new TypeError('Redis command arguments must be strings, numbers, bigints, or byte arrays');
-}
-
-function assertCommandFits(length: number, maximumBytes: number): void {
-  if (length > maximumBytes) {
-    throw new RespProtocolError(`Encoded RESP command exceeds the ${maximumBytes}-byte output limit`);
-  }
 }
 
 function writeValue(
   value: RespValue,
-  output: BufferCollector,
+  output: OutputCollector,
   protocolVersion: RespProtocolVersion,
   maxDepth: number,
   maxAggregateElements: number,
@@ -227,7 +202,7 @@ function writeValue(
 }
 
 function writeAggregate(
-  output: BufferCollector,
+  output: OutputCollector,
   prefix: '*' | '~' | '>',
   items: readonly RespValue[],
   streamed: boolean,
@@ -252,7 +227,7 @@ function writeAggregate(
 }
 
 function writeMap(
-  output: BufferCollector,
+  output: OutputCollector,
   entries: readonly RespMapEntry[],
   streamed: boolean,
   protocolVersion: RespProtocolVersion,
@@ -274,7 +249,7 @@ function writeMap(
 
 function writeEntries(
   entries: readonly RespMapEntry[],
-  output: BufferCollector,
+  output: OutputCollector,
   protocolVersion: RespProtocolVersion,
   maxDepth: number,
   maxAggregateElements: number,
@@ -286,14 +261,14 @@ function writeEntries(
   }
 }
 
-function writeBulk(output: BufferCollector, prefix: '$' | '!', value: Buffer): void {
+function writeBulk(output: OutputCollector, prefix: '$' | '!', value: Buffer): void {
   output.append(`${prefix}${value.length}\r\n`);
   output.append(value);
   output.append('\r\n');
 }
 
-function writeLine(output: BufferCollector, prefix: '+' | '-', value: Buffer): void {
-  if (value.includes(0x0d) || value.includes(0x0a)) {
+function writeLine(output: OutputCollector, prefix: '+' | '-', value: Buffer): void {
+  if (hasLineBreak(value)) {
     throw new TypeError('RESP simple strings and errors cannot contain CR or LF bytes');
   }
   output.append(prefix);
@@ -317,12 +292,6 @@ function formatDouble(value: number): string {
 function validateVerbatimFormat(format: string): void {
   if (!/^[\x21-\x7e]{3}$/.test(format)) {
     throw new TypeError('RESP verbatim string formats must be exactly three printable ASCII characters');
-  }
-}
-
-function validateAggregateCount(count: number, maximum: number): void {
-  if (!Number.isSafeInteger(count) || count < 0 || count > maximum) {
-    throw new RespProtocolError(`RESP aggregate has an invalid element count: ${count}`);
   }
 }
 
