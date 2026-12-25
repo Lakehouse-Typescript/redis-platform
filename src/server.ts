@@ -703,7 +703,7 @@ export class RedisProtocolServer {
   private helloReply(session: MutableSession): RespCommandResponse {
     const entries: RespMapEntry<RespCommandResponse, RespCommandResponse>[] = [
       [bulkString('server'), bulkString(this.options.serverName ?? 'redis')],
-      [bulkString('version'), bulkString(this.options.serverVersion ?? '0.1.0')],
+      [bulkString('version'), bulkString(this.options.serverVersion ?? '0.2.0')],
       [bulkString('proto'), integer(session.protocolVersion)],
       [bulkString('id'), integer(session.id)],
       [bulkString('mode'), bulkString(this.options.mode ?? 'standalone')],

@@ -1,6 +1,6 @@
 {
   "name": "redis-platform",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Build Redis-compatible clients and servers in TypeScript with RESP2 and RESP3 support.",
   "repository": {
     "type": "git",
