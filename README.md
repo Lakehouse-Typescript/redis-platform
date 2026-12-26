@@ -146,7 +146,7 @@ Throw `RedisCommandError` from `execute` or `authenticate` to send its message a
 
 For commands such as `SUBSCRIBE` that acknowledge through push messages, send each acknowledgement with `sendPush()` and return `noReply` from `execute`. The connection remains available for subsequent commands. Applications manage subscription state and remove it in `onClose`.
 
-## Limits and connection options
+## Connection options and capacity
 
 Client and server options expose connection timeouts, command queue sizes, frame and buffer limits, command and pipeline output limits, and response output limits. The default command and response byte limits include 1 MiB of framing overhead for Redis's standard 512 MiB bulk string limit. On the client, `maxQueuedBytes` bounds encoded command data waiting to be written. On the server, it pauses reading from a connection while its waiting commands hold that much input (64 MiB by default). Applications can tune these limits for their workloads.
 
