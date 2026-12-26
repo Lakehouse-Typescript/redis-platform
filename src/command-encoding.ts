@@ -38,9 +38,11 @@ export function encodeSingleCommand(
   maxAggregateElements = defaultMaxAggregateElements,
 ): Buffer {
   validateAggregateCount(args.length, maxAggregateElements);
-  const items: CommandItem[] = [];
-  const itemBytes: number[] = [];
-  const length = measureCommand(args, maxOutputBytes, items, itemBytes);
+  // Bound upfront allocation since a large command may hit the byte limit early.
+  const capacity = Math.min(args.length, 64);
+  const items = new Array<CommandItem>(capacity);
+  const itemBytes = new Array<number>(capacity);
+  const length = measureCommand(args, maxOutputBytes, items, itemBytes, 0);
   const output = Buffer.allocUnsafe(length);
   writeCommand(output, 0, items, itemBytes, 0, items.length);
   return output;
@@ -51,6 +53,7 @@ function measureCommand(
   maxOutputBytes: number,
   items: CommandItem[],
   itemBytes: number[],
+  index = items.length,
 ): number {
   let length = headerBytes(args.length);
   assertCommandFits(length, maxOutputBytes);
@@ -59,8 +62,8 @@ function measureCommand(
     const payloadBytes = typeof item === 'string' ? utf8Length(item) : item.byteLength;
     length += headerBytes(payloadBytes) + payloadBytes + 2;
     assertCommandFits(length, maxOutputBytes);
-    items.push(item);
-    itemBytes.push(payloadBytes);
+    items[index] = item;
+    itemBytes[index++] = payloadBytes;
   }
   return length;
 }

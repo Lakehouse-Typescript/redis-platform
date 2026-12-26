@@ -274,3 +274,11 @@ test('pipeline boundaries preserve mixed arguments and protocol changes', async 
     await server.close();
   }
 });
+
+test('commands preserve binary and UTF-8 arguments at exact output limits', () => {
+  for (const args of [['PING'], ['GET', ''], ['GET', '東京'], ['SET', Buffer.of(0, 255), '😀'], ['SET', 0, -42n], ['MGET', ...Array(64).fill('key')]]) {
+    const expected = encodeRespValue(array(args.map(arg => bulkString(Buffer.isBuffer(arg) ? arg : String(arg)))));
+    assert.deepEqual(encodeCommand(args, { maxOutputBytes: expected.length }), expected);
+    assert.throws(() => encodeCommand(args, { maxOutputBytes: expected.length - 1 }), /output limit/);
+  }
+});
