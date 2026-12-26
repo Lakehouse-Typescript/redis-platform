@@ -157,8 +157,12 @@ The RESP wire types and handshake follow the [Redis serialization protocol speci
 `new RespDecoder({ maxBulkStringBytes: 4 })` accepts a four-byte bulk string
 even when each byte arrives separately. A streamed string uses one budget
 across all chunks. A declared fifth byte raises `RespProtocolError` as soon
-as its length is known. Close that connection and create a fresh decoder for
-the next connection. Both `push` and `finish` reject after a protocol failure.
+as its length is known. `maxStreamedChunks` counts nonempty chunks. The decoder
+rejects an extra chunk as soon as it reads the length header. The zero-length
+terminator is always allowed at the chunk limit.
+
+Close the connection after a protocol error and use a fresh decoder for the
+next connection. Both `push` and `finish` reject after a protocol failure.
 
 ## Build RESP values
 

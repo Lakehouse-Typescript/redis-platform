@@ -55,16 +55,14 @@ class BufferAccumulator {
     this.used += 1;
   }
 
-  append(value: Buffer): void {
-    if (value.length > this.maximum - this.used) {
-      throw new RespProtocolError(`RESP payload exceeds the ${this.maximum}-byte limit`);
-    }
-    if (value.length === 0) {
+  append(value: Buffer, start = 0, end = value.length): void {
+    const length = end - start;
+    if (length === 0) {
       return;
     }
-    this.reserve(value.length);
-    value.copy(this.buffer!, this.used);
-    this.used += value.length;
+    this.reserve(length);
+    value.copy(this.buffer!, this.used, start, end);
+    this.used += length;
   }
 
   finish(): Buffer {
@@ -263,6 +261,19 @@ class ByteQueue {
     }
     this.activeLine ??= new BufferAccumulator(this.maxLineBytes);
     while (true) {
+      // Copy long spans at once. Leave delimiters to the byte path so CRLF
+      // split across chunks follows the same checks as a contiguous pair.
+      const chunk = this.chunks[this.chunkIndex];
+      const start = this.firstChunkOffset;
+      if (!this.lineSawCarriageReturn && chunk !== undefined && chunk.length - start > 32) {
+        const delimiter = findLineDelimiter(chunk, start);
+        const end = delimiter < 0 ? chunk.length : delimiter;
+        this.activeLine.append(chunk, start, end);
+        this.advance(chunk, end - start);
+        if (delimiter < 0) {
+          continue;
+        }
+      }
       const byte = this.readByte();
       if (byte === undefined) {
         return undefined;
@@ -700,6 +711,9 @@ export class RespDecoder {
         this.emit({ kind: 'streamed-bulk-string', chunks: pending.chunks }, output);
         return NO_VALUE;
       }
+      if (pending.chunks.length >= this.limits.maxStreamedChunks) {
+        throw new RespProtocolError(`RESP streamed bulk string exceeds the ${this.limits.maxStreamedChunks}-chunk limit`);
+      }
       if (length > this.limits.maxBulkStringBytes - pending.totalBytes) {
         throw new RespProtocolError(`RESP streamed bulk string exceeds the ${this.limits.maxBulkStringBytes}-byte limit`);
       }
@@ -733,9 +747,6 @@ export class RespDecoder {
       return NEED_MORE;
     }
     assertTerminator(terminator);
-    if (pending.chunks.length >= this.limits.maxStreamedChunks) {
-      throw new RespProtocolError(`RESP streamed bulk string exceeds the ${this.limits.maxStreamedChunks}-chunk limit`);
-    }
     pending.chunks.push(payload.finish());
     pending.totalBytes += length;
     pending.length = undefined;

@@ -268,3 +268,21 @@ test('standalone replies match nested encoding at exact byte limits', () => {
   }
   assert.throws(() => encodeRespValue(simpleError('ERR\rbroken')), TypeError);
 });
+
+test('streamed bulk chunk limits reject extra headers but allow the terminator', () => {
+  for (const limit of [0, 1]) {
+    const prefix = '$?\r\n' + ';1\r\na\r\n'.repeat(limit);
+    const options = { maxStreamedChunks: limit };
+    const valid = decodeRespValue(Buffer.from(prefix + ';0\r\n'), options);
+    assert.deepEqual(valid, streamedBulkString(limit ? [Buffer.from('a')] : []));
+
+    const decoder = new RespDecoder(options);
+    const output = decoder.push(Buffer.from('+OK\r\n' + prefix + ';16384\r'));
+    assert.throws(() => decoder.push(Buffer.from('\n'), output), {
+      name: 'RespProtocolError',
+      message: `RESP streamed bulk string exceeds the ${limit}-chunk limit`,
+    });
+    assert.deepEqual(output, [simpleString('OK')]);
+    assert.throws(() => decoder.finish(), /failed/);
+  }
+});
