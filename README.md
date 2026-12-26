@@ -1,11 +1,10 @@
-# redis-platform
+# Redis Platform — TypeScript client and RESP server
 
-Node.js 22.15.0+ · [npm][lh-pkg] · [Ecosystem][lh-hub]
+Connect to Redis or build a Redis-compatible server in TypeScript with binary-safe RESP2 and RESP3 codecs. In Node.js, plug your application’s command handler into the server and use existing Redis clients to call it.
 
-`redis-platform` is a TypeScript RESP2 and RESP3 toolkit for Node.js. It provides binary-safe codecs, a Redis client, and a callback-driven server that connects an application command handler to Redis-compatible clients.
+Node.js 22.15.0+ · [`redis-platform` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
 [Quick start](#codec) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
-
 
 ## Install
 

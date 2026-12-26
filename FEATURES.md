@@ -1,4 +1,6 @@
-# Redis protocol features
+# Redis Platform features
+
+[Quick start](README.md#codec) · [redis-platform](README.md)
 
 ## Encode and decode RESP
 
