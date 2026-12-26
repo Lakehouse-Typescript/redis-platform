@@ -382,6 +382,15 @@ export class RespDecoder {
     this.queue = new ByteQueue(this.limits.maxBufferedBytes, this.limits.maxLineBytes);
   }
 
+  protected get protocolVersion(): RespProtocolVersion {
+    return this.limits.protocolVersion;
+  }
+
+  /** A client can dispatch a complete frame before decoding the next one. */
+  protected emitValue(value: RespValue, output: RespValue[]): void {
+    output.push(value);
+  }
+
   get bufferedBytes(): number {
     return this.queue.bufferedBytes;
   }
@@ -461,7 +470,7 @@ export class RespDecoder {
           this.assertFrameLimit();
           continue;
         }
-        this.pending ??= createPending(prefix, this.stack, this.limits.protocolVersion);
+        this.pending ??= createPending(prefix, this.stack, this.protocolVersion);
       }
 
       const result = this.readPending(output);
@@ -510,7 +519,7 @@ export class RespDecoder {
       }
       case 0x25:
       case 0x7e: {
-        const count = this.limits.protocolVersion === 3 ? this.queue.readDecimal(false) : undefined;
+        const count = this.protocolVersion === 3 ? this.queue.readDecimal(false) : undefined;
         if (count === undefined) {
           return false;
         }
@@ -592,7 +601,7 @@ export class RespDecoder {
       }
       const lengthText = readAscii(line, 'bulk string length');
       if (pending.prefix === '$' && lengthText === '?') {
-        if (this.limits.protocolVersion !== 3) {
+        if (this.protocolVersion !== 3) {
           throw new RespProtocolError('Streamed bulk strings require RESP3');
         }
         this.pending = {
@@ -740,7 +749,7 @@ export class RespDecoder {
     const lengthText = readAscii(line, 'aggregate length');
     const kind = aggregateKind(prefix);
     if (lengthText === '?') {
-      if (this.limits.protocolVersion !== 3 || (prefix !== '*' && prefix !== '%' && prefix !== '~')) {
+      if (this.protocolVersion !== 3 || (prefix !== '*' && prefix !== '%' && prefix !== '~')) {
         throw new RespProtocolError('This RESP aggregate type does not support streamed encoding');
       }
       this.pushAggregateFrame({ kind, streamed: true, remaining: null, values: [] });
@@ -785,9 +794,9 @@ export class RespDecoder {
       const parent = this.stack[this.stack.length - 1];
       if (parent === undefined) {
         this.assertFrameLimit();
-        output.push(value);
         this.totalAggregateElements = 0;
         this.frameStart = this.queue.totalConsumed;
+        this.emitValue(value, output);
         return;
       }
 

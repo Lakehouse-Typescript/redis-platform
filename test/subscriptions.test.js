@@ -28,6 +28,8 @@ async function startPubSubPeer(initialVersion) {
             else names[scope].add(target);
             socket.write(frame(name.toLowerCase(), target, `:${count()}\r\n`));
           }
+        } else if (name === 'HELLO' && protocolVersion === 2 && names[''].size > 0) {
+          socket.write(`${frame('message', [...names['']][0], bulk('hi'))}-ERR subscribed\r\n`);
         } else if (name === 'HELLO') {
           socket.write(protocolVersion === 3 ? '%1\r\n+proto\r\n:3\r\n' : '*2\r\n+proto\r\n:2\r\n');
         } else if (name === 'PUBLISH-TO-SELF') {
@@ -46,6 +48,25 @@ async function startPubSubPeer(initialVersion) {
   await once(server, 'listening');
   return { server, port: server.address().port };
 }
+
+test('a RESP2 message before a HELLO error stays out of the reply queue', { timeout: 10_000 }, async () => {
+  const { server, port } = await startPubSubPeer(2);
+  const pushes = [];
+  const client = await RedisProtocolClient.connect({
+    port, protocolVersion: 2, onPush: (value) => pushes.push(value.items[0].value.toString()),
+  });
+  try {
+    await client.sendCommand(['SUBSCRIBE', 'news']);
+    await assert.rejects(client.sendCommand(['HELLO', 3]), { code: 'ERR', message: 'ERR subscribed' });
+    assert.deepEqual(pushes, ['subscribe', 'message']);
+    assert.equal(client.protocolVersion, 2);
+    await client.sendCommand(['UNSUBSCRIBE']);
+    assert.deepEqual(await client.ping(), simpleString('PONG'));
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
 
 for (const protocolVersion of [2, 3]) {
   test(`RESP${protocolVersion} subscription state follows each scope`, { timeout: 10_000 }, async () => {

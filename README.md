@@ -67,11 +67,23 @@ try {
 }
 ```
 
-Use `protocolVersion: 2` or `protocolVersion: 3` to select a protocol version explicitly. Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
+Use `protocolVersion: 2` or `protocolVersion: 3` to select the initial protocol.
+You can switch later with `await client.sendCommand(['HELLO', 3])` or
+`await client.sendCommand(['HELLO', 2])`. A successful switch takes effect
+in reply order, even within a pipeline. If Redis rejects `HELLO`,
+`client.protocolVersion` stays unchanged. Pub/Sub messages still go to
+`onPush` while the client waits for the reply.
+
+Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
 
 Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaults to `0`, and timeout values range from `0` through `2,147,483,647` milliseconds. A command timeout or abort ends the connection so later replies remain aligned with their commands.
 
 `pipeline()` returns replies in command order. An individual Redis error is returned as a `RedisServerError` in its position. Connection, timeout, and abort failures reject the pipeline.
+
+If Redis sends a malformed frame, the client delivers all complete replies
+and pushes before that frame, even when they arrive in the same TCP read.
+The client then disconnects and rejects outstanding commands with
+`RespProtocolError`. A pipeline missing any reply rejects as a whole.
 
 `close()` stops accepting commands, waits for outstanding replies, and then closes the connection. After `closeTimeoutMs` (5 seconds by default, `0` to wait indefinitely) it ends the connection and rejects the commands that are still waiting, such as a blocking `BLPOP`. `destroy()` ends the connection immediately.
 

@@ -10,6 +10,7 @@ import type {
   RedisProtocolClientOptions,
   RespBulkError,
   RespCommandArgument,
+  RespDecoderOptions,
   RespProtocolPreference,
   RespProtocolVersion,
   RespSimpleError,
@@ -60,6 +61,25 @@ interface PendingCommand {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
+/** Dispatch each frame in wire order, even if a later frame in the same read is malformed. */
+class ReplyDecoder extends RespDecoder {
+  constructor(
+    options: RespDecoderOptions,
+    private readonly versionForReply: () => RespProtocolVersion,
+    private readonly dispatch: (value: RespValue) => void,
+  ) {
+    super(options);
+  }
+
+  protected override get protocolVersion(): RespProtocolVersion {
+    return this.versionForReply();
+  }
+
+  protected override emitValue(value: RespValue): void {
+    this.dispatch(value);
+  }
+}
+
 export class RedisProtocolClient {
   private readonly decoder: RespDecoder;
   private readonly pending: (PendingCommand | undefined)[] = [];
@@ -81,8 +101,6 @@ export class RedisProtocolClient {
   private closing = false;
   private closeRequested = false;
   private queuedWriteBytes = 0;
-  /** The decoder already rejects RESP3 types when RESP2 was requested. */
-  private readonly decodesResp2: boolean;
   private terminalError: Error | undefined;
   private currentProtocolVersion: RespProtocolVersion = 2;
   private readonly subscriptions: Record<SubscriptionScope, Set<string>> = {
@@ -98,12 +116,12 @@ export class RedisProtocolClient {
     private readonly socket: RedisSocket,
     private readonly options: RedisProtocolClientOptions,
   ) {
-    const requestedVersion = options.protocolVersion ?? 'auto';
-    this.decodesResp2 = requestedVersion === 2;
-    this.decoder = new RespDecoder({
-      ...options.decoderOptions,
-      protocolVersion: this.decodesResp2 ? 2 : 3,
-    });
+    this.decoder = new ReplyDecoder(
+      { ...options.decoderOptions, protocolVersion: 3 },
+      // HELLO 3 itself replies with a map, even on a connection that started in RESP2.
+      () => (this.currentProtocolVersion === 3 || this.pendingName() === 'HELLO') ? 3 : 2,
+      (value) => this.handleValue(value),
+    );
     this.maxPendingCommands = options.maxPendingCommands ?? defaultMaxPendingCommands;
     this.maxQueuedBytes = options.maxQueuedBytes ?? defaultMaxQueuedBytes;
     this.maxCommandBytes = options.maxCommandBytes ?? defaultMaxCommandBytes;
@@ -499,9 +517,7 @@ export class RedisProtocolClient {
 
   private readonly onData = (chunk: Buffer): void => {
     try {
-      for (const value of this.decoder.push(chunk)) {
-        this.handleValue(value);
-      }
+      this.decoder.push(chunk);
     } catch (cause) {
       this.failConnection(toError(cause));
     }
@@ -537,16 +553,14 @@ export class RedisProtocolClient {
     this.failConnection(this.terminalError ?? new Error('Redis connection closed'));
   };
 
+  private pendingName(): string | undefined {
+    const head = this.pending[this.pendingIndex];
+    if (head === undefined) return undefined;
+    return typeof head.names === 'string' ? head.names : head.names[head.names.length - head.remaining];
+  }
+
   private handleValue(value: RespValue): void {
     const core = unwrapAttributes(value);
-    const head = this.pending[this.pendingIndex];
-    const name = head === undefined || typeof head.names === 'string'
-      ? head?.names
-      : head.names[head.names.length - head.remaining];
-    const replyVersion = name === 'HELLO' && core.kind !== 'push' && !isErrorReply(core)
-      ? readHelloProtocolVersion(core)
-      : this.currentProtocolVersion;
-    if (!this.decodesResp2) assertValueForProtocol(value, replyVersion);
     if (core.kind === 'push') {
       if (this.currentProtocolVersion !== 3) {
         throw new RespProtocolError('Received a RESP3 push while using RESP2');
@@ -555,10 +569,13 @@ export class RedisProtocolClient {
       return;
     }
 
+    const head = this.pending[this.pendingIndex];
+    const name = this.pendingName();
     const subscribed = this.currentProtocolVersion === 2 && this.isSubscribed();
     if (subscribed || head?.subscription !== undefined) {
       const acknowledgement = getPubSubKind(core);
       if (acknowledgement !== undefined && (subscribed || head?.subscription?.acknowledgement === acknowledgement)) {
+        if (name === 'HELLO') assertValueForProtocol(value, this.currentProtocolVersion);
         this.handlePush(value, core);
         return;
       }
@@ -567,6 +584,10 @@ export class RedisProtocolClient {
     if (head === undefined) {
       throw new RespProtocolError('Received a Redis reply with no matching command');
     }
+    const replyVersion = name === 'HELLO' && !isErrorReply(core)
+      ? readHelloProtocolVersion(core)
+      : this.currentProtocolVersion;
+    if (name === 'HELLO') assertValueForProtocol(value, replyVersion);
     if (head.remaining > 1) {
       head.remaining -= 1;
       this.pendingCount -= 1;
@@ -761,7 +782,7 @@ function validateOptions(options: RedisProtocolClientOptions): void {
   }
   new RespDecoder({
     ...options.decoderOptions,
-    protocolVersion: protocolVersion === 2 ? 2 : 3,
+    protocolVersion: 3,
   });
 }
 
