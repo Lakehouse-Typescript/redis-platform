@@ -1,5 +1,5 @@
 import { hasLineBreak, writeAscii, writeBytes } from './bytes.js';
-import { defaultMaxAggregateElements, measureCommand, validateAggregateCount, writeCommand } from './command-encoding.js';
+import { defaultMaxAggregateElements, encodeSingleCommand, headerBytes, validateAggregateCount, writeHeader } from './command-encoding.js';
 import { RespProtocolError } from './errors.js';
 import type {
   RespCommandArgument,
@@ -67,6 +67,29 @@ export function encodeRespValue(value: RespValue, options: RespEncoderOptions = 
   validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
   validateProtocolVersion(protocolVersion);
 
+  // Common standalone replies have an exact size and need no intermediate parts.
+  switch (value.kind) {
+    case 'simple-string':
+    case 'simple-error': {
+      const bytes = value.value;
+      validateLine(bytes);
+      const output = allocateReply(bytes.length + 3, maxOutputBytes);
+      output[0] = value.kind === 'simple-string' ? 0x2b : 0x2d;
+      return finishPayload(output, 1, bytes);
+    }
+    case 'bulk-string': {
+      const bytes = value.value;
+      const output = allocateReply(headerBytes(bytes.length) + bytes.length + 2, maxOutputBytes);
+      return finishPayload(output, writeHeader(output, 0, 0x24, bytes.length), bytes);
+    }
+    case 'integer': {
+      const line = integerLine(value.value);
+      const output = allocateReply(line.length, maxOutputBytes);
+      writeAscii(output, 0, line);
+      return output;
+    }
+  }
+
   const output = new OutputCollector(maxOutputBytes);
   writeValue(value, output, protocolVersion, maxDepth, maxAggregateElements, 0, true);
   return output.toBuffer();
@@ -81,10 +104,7 @@ export function encodeCommand(args: readonly RespCommandArgument[], options: Res
   const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes;
   validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
 
-  const command = measureCommand(args, maxOutputBytes, maxAggregateElements);
-  const output = Buffer.allocUnsafe(command.length);
-  writeCommand(command, output, 0);
-  return output;
+  return encodeSingleCommand(args, maxOutputBytes, maxAggregateElements);
 }
 
 function writeValue(
@@ -107,10 +127,7 @@ function writeValue(
       writeLine(output, '-', value.value);
       return;
     case 'integer':
-      if (value.value < int64Min || value.value > int64Max) {
-        throw new RangeError('RESP integers must fit in a signed 64-bit integer');
-      }
-      output.append(`:${value.value}\r\n`);
+      output.append(integerLine(value.value));
       return;
     case 'bulk-string':
       writeBulk(output, '$', value.value);
@@ -267,10 +284,35 @@ function writeBulk(output: OutputCollector, prefix: '$' | '!', value: Buffer): v
   output.append('\r\n');
 }
 
-function writeLine(output: OutputCollector, prefix: '+' | '-', value: Buffer): void {
+function allocateReply(length: number, maxBytes: number): Buffer {
+  if (length > maxBytes) {
+    throw new RespProtocolError(`Encoded RESP value exceeds the ${maxBytes}-byte output limit`);
+  }
+  return Buffer.allocUnsafe(length);
+}
+
+function finishPayload(output: Buffer, offset: number, bytes: Buffer): Buffer {
+  const end = writeBytes(output, offset, bytes);
+  output[end] = 0x0d;
+  output[end + 1] = 0x0a;
+  return output;
+}
+
+function integerLine(value: bigint): string {
+  if (value < int64Min || value > int64Max) {
+    throw new RangeError('RESP integers must fit in a signed 64-bit integer');
+  }
+  return `:${value}\r\n`;
+}
+
+function validateLine(value: Buffer): void {
   if (hasLineBreak(value)) {
     throw new TypeError('RESP simple strings and errors cannot contain CR or LF bytes');
   }
+}
+
+function writeLine(output: OutputCollector, prefix: '+' | '-', value: Buffer): void {
+  validateLine(value);
   output.append(prefix);
   output.append(value);
   output.append('\r\n');

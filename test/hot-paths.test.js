@@ -4,7 +4,7 @@ import { createConnection, createServer } from 'node:net';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  RedisProtocolClient, RedisProtocolServer, RespDecoder, array, bulkString, encodeCommand, encodeRespValue,
+  RedisProtocolClient, RedisProtocolServer, RedisServerError, RespDecoder, array, bulkString, encodeCommand, encodeRespValue,
   integer, map, nullBulkString, set, simpleError, simpleString,
 } from '../dist/index.js';
 
@@ -181,6 +181,94 @@ test('each command sees the session as it was when the command started', { timeo
     assert.deepEqual(sessions.map(({ database, clientName, protocolVersion }) => [database, clientName, protocolVersion]),
       [[0, undefined, 3], [4, undefined, 3], [4, 'worker', 3], [4, 'worker', 2]]);
     assert.ok(sessions.every((session) => Object.isFrozen(session)));
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('partial pipeline replies release slots individually and pushes keep their position', { timeout: 10_000 }, async () => {
+  let socket;
+  const peer = await startPeer((connection) => {
+    socket = connection;
+    connection.once('data', () => connection.write('-ERR first\r\n+OK\r\n>1\r\n+notice\r\n'));
+  });
+  let pushed;
+  const notice = new Promise((resolve) => { pushed = resolve; });
+  const client = await RedisProtocolClient.connect({ port: peer.port, maxPendingCommands: 4, onPush: pushed });
+  try {
+    const first = client.pipeline([['FAIL'], ['SET', 'k', 'v'], ['PING'], ['ECHO', 'x']]);
+    assert.equal(client.pendingCommandCount, 4);
+    await assert.rejects(client.ping(), RangeError);
+    await notice;
+    assert.equal(client.pendingCommandCount, 2);
+    const second = client.pipeline([['PING']]);
+    const third = client.ping();
+    assert.equal(client.pendingCommandCount, 4);
+    await assert.rejects(client.pipeline([['PING']]), RangeError);
+    socket.write('+PONG\r\n$1\r\nx\r\n+second\r\n+third\r\n');
+    const [error, ...replies] = await first;
+    assert.ok(error instanceof RedisServerError);
+    assert.deepEqual(replies, [simpleString('OK'), simpleString('PONG'), bulkString('x')]);
+    assert.deepEqual(await second, [simpleString('second')]);
+    assert.deepEqual(await third, simpleString('third'));
+    assert.equal(client.pendingCommandCount, 0);
+  } finally {
+    client.destroy();
+    peer.server.close();
+  }
+});
+
+test('a disconnect after a partial pipeline rejects all unfinished work', { timeout: 10_000 }, async () => {
+  const peer = await startPeer((socket) => {
+    socket.once('data', () => socket.end('+PONG\r\n'));
+  });
+  const client = await RedisProtocolClient.connect({ port: peer.port });
+  const controller = new AbortController();
+  try {
+    const results = await Promise.allSettled([
+      client.pipeline([['PING'], ['PING'], ['PING']], { signal: controller.signal }),
+      client.ping(), client.pipeline([['PING'], ['PING']]),
+    ]);
+    assert.deepEqual(results.map(({ status }) => status), ['rejected', 'rejected', 'rejected']);
+    assert.equal(client.pendingCommandCount, 0);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  } finally {
+    client.destroy();
+    peer.server.close();
+  }
+});
+
+test('destroy rejects a pipeline even when the reason is a RedisServerError', { timeout: 10_000 }, async () => {
+  const { server, port } = await startServer(() => simpleString('OK'));
+  const client = await RedisProtocolClient.connect({ port });
+  try {
+    const reason = new RedisServerError('ERR stopped', 'ERR', Buffer.from('ERR stopped'));
+    const replies = client.pipeline([['PING'], ['PING']]);
+    client.destroy(reason);
+    await assert.rejects(replies, (error) => error === reason);
+    assert.equal(client.pendingCommandCount, 0);
+  } finally {
+    client.destroy();
+    await server.close();
+  }
+});
+
+test('pipeline boundaries preserve mixed arguments and protocol changes', async () => {
+  const { server, port } = await startServer(({ args }) => array(args.map(bulkString)));
+  const client = await RedisProtocolClient.connect({ port });
+  try {
+    const binary = Uint8Array.of(0, 13, 10, 255);
+    const args = ['café', binary, -42, 9007199254740993n, ...Array(6).fill('')];
+    const replies = await client.pipeline([
+      ['PING'], ['HELLO', 2], ['ARGS', ...args], ['HELLO', 3], ['ECHO', binary],
+    ]);
+    assert.deepEqual(replies[0], simpleString('PONG'));
+    assert.equal(replies[1].kind, 'array');
+    assert.deepEqual(replies[2], array(args.map((arg) => bulkString(arg === binary ? arg : String(arg)))));
+    assert.equal(replies[3].kind, 'map');
+    assert.deepEqual(replies[4], bulkString(binary));
+    assert.equal(client.protocolVersion, 3);
   } finally {
     await client.close();
     await server.close();

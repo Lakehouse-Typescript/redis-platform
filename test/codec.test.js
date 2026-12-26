@@ -248,3 +248,23 @@ test('bulk limits hold across every split and a failed decoder stays closed', ()
     }
   }
 });
+
+test('standalone replies match nested encoding at exact byte limits', () => {
+  const replies = [
+    simpleString(''), simpleString('café'), simpleError('ERR no'),
+    integer(-(1n << 63n)), integer((1n << 63n) - 1n),
+    ...[0, 9, 10, 32, 33, 99, 100, 1024].map((length) => bulkString(Buffer.alloc(length, 0xff))),
+  ];
+  for (const protocolVersion of [2, 3]) {
+    for (const reply of replies) {
+      const expected = encodeRespValue(array([reply]), { protocolVersion }).subarray(4);
+      const options = { protocolVersion, maxOutputBytes: expected.length };
+      const encoded = encodeRespValue(reply, options);
+      assert.deepEqual(encoded, expected);
+      encoded.fill(0);
+      assert.deepEqual(encodeRespValue(reply, options), expected);
+      assert.throws(() => encodeRespValue(reply, { ...options, maxOutputBytes: expected.length - 1 }), RespProtocolError);
+    }
+  }
+  assert.throws(() => encodeRespValue(simpleError('ERR\rbroken')), TypeError);
+});

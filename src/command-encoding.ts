@@ -4,21 +4,54 @@ import type { RespCommandArgument } from './types.js';
 
 export const defaultMaxAggregateElements = 1_000_000;
 
-/** A validated command with its encoded size, ready to write into a buffer. */
-export interface MeasuredCommand {
-  readonly items: readonly (string | Uint8Array)[];
-  readonly itemBytes: readonly number[];
-  readonly length: number;
+type CommandItem = string | Uint8Array;
+
+/** Keep measured arguments flat so a pipeline needs no per-command scratch arrays. */
+export class CommandBatch {
+  private readonly items: CommandItem[] = [];
+  private readonly itemBytes: number[] = [];
+  private readonly ends: number[] = [];
+  length = 0;
+
+  append(args: readonly RespCommandArgument[], maxOutputBytes: number): void {
+    validateAggregateCount(args.length, defaultMaxAggregateElements);
+    this.length += measureCommand(args, maxOutputBytes, this.items, this.itemBytes);
+    this.ends.push(this.items.length);
+  }
+
+  encode(): Buffer {
+    const output = Buffer.allocUnsafe(this.length);
+    let offset = 0;
+    let start = 0;
+    for (const end of this.ends) {
+      offset = writeCommand(output, offset, this.items, this.itemBytes, start, end);
+      start = end;
+    }
+    return output;
+  }
 }
 
-export function measureCommand(
+/** A single command does not need batch metadata. */
+export function encodeSingleCommand(
   args: readonly RespCommandArgument[],
   maxOutputBytes: number,
   maxAggregateElements = defaultMaxAggregateElements,
-): MeasuredCommand {
+): Buffer {
   validateAggregateCount(args.length, maxAggregateElements);
-  const items: (string | Uint8Array)[] = [];
+  const items: CommandItem[] = [];
   const itemBytes: number[] = [];
+  const length = measureCommand(args, maxOutputBytes, items, itemBytes);
+  const output = Buffer.allocUnsafe(length);
+  writeCommand(output, 0, items, itemBytes, 0, items.length);
+  return output;
+}
+
+function measureCommand(
+  args: readonly RespCommandArgument[],
+  maxOutputBytes: number,
+  items: CommandItem[],
+  itemBytes: number[],
+): number {
   let length = headerBytes(args.length);
   assertCommandFits(length, maxOutputBytes);
   for (const argument of args) {
@@ -29,14 +62,19 @@ export function measureCommand(
     items.push(item);
     itemBytes.push(payloadBytes);
   }
-  return { items, itemBytes, length };
+  return length;
 }
 
-/** Writes a command and returns the offset after it. */
-export function writeCommand(command: MeasuredCommand, output: Buffer, start: number): number {
-  const { items, itemBytes } = command;
-  let offset = writeHeader(output, start, 0x2a, items.length);
-  for (let index = 0; index < items.length; index += 1) {
+function writeCommand(
+  output: Buffer,
+  offset: number,
+  items: readonly CommandItem[],
+  itemBytes: readonly number[],
+  start: number,
+  end: number,
+): number {
+  offset = writeHeader(output, offset, 0x2a, end - start);
+  for (let index = start; index < end; index += 1) {
     const item = items[index]!;
     const payloadBytes = itemBytes[index]!;
     offset = writeHeader(output, offset, 0x24, payloadBytes);
@@ -48,9 +86,8 @@ export function writeCommand(command: MeasuredCommand, output: Buffer, start: nu
     } else {
       offset += output.write(item, offset, 'utf8');
     }
-    output[offset] = 0x0d;
-    output[offset + 1] = 0x0a;
-    offset += 2;
+    output[offset++] = 0x0d;
+    output[offset++] = 0x0a;
   }
   return offset;
 }
@@ -61,11 +98,11 @@ export function validateAggregateCount(count: number, maximum: number): void {
   }
 }
 
-function headerBytes(count: number): number {
+export function headerBytes(count: number): number {
   return (count < 10 ? 1 : count < 100 ? 2 : String(count).length) + 3;
 }
 
-function writeHeader(output: Buffer, start: number, prefix: number, count: number): number {
+export function writeHeader(output: Buffer, start: number, prefix: number, count: number): number {
   let offset = start;
   output[offset++] = prefix;
   if (count < 10) {
@@ -78,7 +115,7 @@ function writeHeader(output: Buffer, start: number, prefix: number, count: numbe
   return offset;
 }
 
-function commandItem(argument: RespCommandArgument): string | Uint8Array {
+function commandItem(argument: RespCommandArgument): CommandItem {
   if (typeof argument === 'string' || argument instanceof Uint8Array) {
     return argument;
   }

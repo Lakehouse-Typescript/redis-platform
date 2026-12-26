@@ -3,7 +3,7 @@ import { createConnection, isIP, type Socket } from 'node:net';
 import { connect as connectTls, type TLSSocket } from 'node:tls';
 import { RedisCommandTimeoutError, RedisServerError, RespProtocolError } from './errors.js';
 import { RespDecoder } from './decoder.js';
-import { measureCommand, writeCommand, type MeasuredCommand } from './command-encoding.js';
+import { CommandBatch, encodeSingleCommand } from './command-encoding.js';
 import { array } from './values.js';
 import type {
   RedisCommandOptions,
@@ -51,18 +51,21 @@ interface SubscriptionProgress {
 interface PendingCommand {
   readonly resolve: (value: RespValue) => void;
   readonly reject: (error: Error) => void;
+  readonly onServerError: (error: RedisServerError) => void;
   readonly signal: AbortSignal | undefined;
   abortHandler: (() => void) | undefined;
   readonly subscription: SubscriptionProgress | undefined;
-  readonly name: string;
+  readonly names: string | readonly string[];
+  remaining: number;
   timer: ReturnType<typeof setTimeout> | undefined;
-  settled: boolean;
 }
 
 export class RedisProtocolClient {
   private readonly decoder: RespDecoder;
   private readonly pending: (PendingCommand | undefined)[] = [];
   private pendingIndex = 0;
+  // A pipeline occupies one queue entry but consumes one slot per unanswered command.
+  private pendingCount = 0;
   private readonly pushListeners = new Set<(value: RespValue) => void>();
   private readonly maxPendingCommands: number;
   private readonly maxQueuedBytes: number;
@@ -160,12 +163,13 @@ export class RedisProtocolClient {
   }
 
   get pendingCommandCount(): number {
-    return this.pending.length - this.pendingIndex;
+    return this.pendingCount;
   }
 
   private takePending(): PendingCommand | undefined {
     const pending = this.pending[this.pendingIndex];
     if (pending === undefined) return undefined;
+    this.pendingCount -= pending.remaining;
     this.pending[this.pendingIndex++] = undefined;
     if (this.pendingIndex === this.pending.length) {
       this.pending.length = 0;
@@ -208,7 +212,7 @@ export class RedisProtocolClient {
     const outputLimit = Math.min(this.maxCommandBytes, availableQueuedBytes);
     let bytes: Buffer;
     try {
-      bytes = this.encode(args, outputLimit);
+      bytes = encodeSingleCommand(args, outputLimit);
     } catch (cause) {
       if (availableQueuedBytes <= this.maxCommandBytes && isOutputLimitError(cause)) {
         return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxQueuedBytes} command bytes`, { cause }));
@@ -217,7 +221,7 @@ export class RedisProtocolClient {
     }
     const name = getCommandName(args);
     return new Promise<RespValue>((resolve, reject) => {
-      this.pending.push(this.createPending(name, subscriptionProgress(name, args.length), resolve, reject, options));
+      this.enqueuePending(name, subscriptionProgress(name, args.length), resolve, reject, options);
       this.queueWrite(bytes);
     });
   }
@@ -251,11 +255,10 @@ export class RedisProtocolClient {
       return Promise.reject(new RangeError(`Redis client cannot queue more than ${this.maxPendingCommands} commands`));
     }
 
-    const measured: MeasuredCommand[] = [];
-    let byteLength = 0;
+    const batch = new CommandBatch();
     for (const args of commands) {
-      const remainingPipelineBytes = this.maxPipelineBytes - byteLength;
-      const remainingQueuedBytes = this.maxQueuedBytes - this.queuedWriteBytes - byteLength;
+      const remainingPipelineBytes = this.maxPipelineBytes - batch.length;
+      const remainingQueuedBytes = this.maxQueuedBytes - this.queuedWriteBytes - batch.length;
       const outputLimit = Math.min(this.maxCommandBytes, remainingPipelineBytes, remainingQueuedBytes);
       if (outputLimit <= 0) {
         if (remainingPipelineBytes <= remainingQueuedBytes) {
@@ -263,9 +266,8 @@ export class RedisProtocolClient {
         }
         throw new RangeError(`Redis client cannot queue more than ${this.maxQueuedBytes} command bytes`);
       }
-      let command: MeasuredCommand;
       try {
-        command = measureCommand(args, outputLimit);
+        batch.append(args, outputLimit);
       } catch (cause) {
         if (isOutputLimitError(cause)) {
           if (remainingPipelineBytes <= remainingQueuedBytes && remainingPipelineBytes <= this.maxCommandBytes) {
@@ -277,12 +279,8 @@ export class RedisProtocolClient {
         }
         throw cause;
       }
-      measured.push(command);
-      byteLength += command.length;
     }
-    const bytes = Buffer.allocUnsafe(byteLength);
-    let offset = 0;
-    for (const command of measured) offset = writeCommand(command, bytes, offset);
+    const bytes = batch.encode();
 
     return new Promise((resolve, reject) => {
       // Replies arrive in command order, so every command can share these callbacks.
@@ -291,16 +289,9 @@ export class RedisProtocolClient {
         replies.push(reply);
         if (replies.length === names.length) resolve(replies);
       };
-      const fail = (error: Error): void => {
-        if (error instanceof RedisServerError) collect(error);
-        else reject(error);
-      };
-      // The last command stays pending longest, so its timer and abort handler cover the others.
-      const last = this.createPending(names[names.length - 1]!, undefined, collect, fail, options);
-      for (let index = 0; index < names.length - 1; index += 1) {
-        this.pending.push(this.createPending(names[index]!, undefined, collect, fail));
-      }
-      this.pending.push(last);
+      // Only errors received as replies belong in the results. A connection
+      // failure must reject the whole batch, regardless of its error class.
+      this.enqueuePending(names, undefined, collect, reject, options, collect);
       this.queueWrite(bytes);
     });
   }
@@ -432,33 +423,25 @@ export class RedisProtocolClient {
     }
   }
 
-  private encode(args: readonly RespCommandArgument[], maxOutputBytes: number): Buffer {
-    const command = measureCommand(args, maxOutputBytes);
-    const bytes = Buffer.allocUnsafe(command.length);
-    writeCommand(command, bytes, 0);
-    return bytes;
-  }
-
-  private createPending(
-    name: string,
+  private enqueuePending(
+    names: string | readonly string[],
     subscription: SubscriptionProgress | undefined,
     resolve: (value: RespValue) => void,
     reject: (error: Error) => void,
-    options?: RedisCommandOptions,
-  ): PendingCommand {
+    options: RedisCommandOptions,
+    onServerError: (error: RedisServerError) => void = reject,
+  ): void {
     const pending: PendingCommand = {
       resolve,
       reject,
-      signal: options?.signal,
+      onServerError,
+      signal: options.signal,
       abortHandler: undefined,
       subscription,
-      name,
+      names,
+      remaining: typeof names === 'string' ? 1 : names.length,
       timer: undefined,
-      settled: false,
     };
-    if (options === undefined) {
-      return pending;
-    }
     if (options.signal !== undefined) {
       const abortHandler = (): void => this.failConnection(abortError(options.signal));
       options.signal.addEventListener('abort', abortHandler, { once: true });
@@ -469,7 +452,8 @@ export class RedisProtocolClient {
       pending.timer = setTimeout(() => this.failConnection(new RedisCommandTimeoutError(timeoutMs)), timeoutMs);
       pending.timer.unref?.();
     }
-    return pending;
+    this.pending.push(pending);
+    this.pendingCount += pending.remaining;
   }
 
   private queueWrite(bytes: Buffer): void {
@@ -556,7 +540,10 @@ export class RedisProtocolClient {
   private handleValue(value: RespValue): void {
     const core = unwrapAttributes(value);
     const head = this.pending[this.pendingIndex];
-    const replyVersion = head?.name === 'HELLO' && core.kind !== 'push' && !isErrorReply(core)
+    const name = head === undefined || typeof head.names === 'string'
+      ? head?.names
+      : head.names[head.names.length - head.remaining];
+    const replyVersion = name === 'HELLO' && core.kind !== 'push' && !isErrorReply(core)
       ? readHelloProtocolVersion(core)
       : this.currentProtocolVersion;
     if (!this.decodesResp2) assertValueForProtocol(value, replyVersion);
@@ -577,25 +564,28 @@ export class RedisProtocolClient {
       }
     }
 
-    const pending = this.takePending();
-    if (pending === undefined) {
+    if (head === undefined) {
       throw new RespProtocolError('Received a Redis reply with no matching command');
     }
-    this.clearPending(pending);
+    if (head.remaining > 1) {
+      head.remaining -= 1;
+      this.pendingCount -= 1;
+    } else {
+      this.takePending();
+      this.clearPending(head);
+    }
     if (isErrorReply(core)) {
-      pending.settled = true;
-      pending.reject(createServerError(core.value));
+      head.onServerError(createServerError(core.value));
       return;
     }
-    if (pending.name === 'HELLO') {
+    if (name === 'HELLO') {
       this.currentProtocolVersion = replyVersion;
-    } else if (pending.name === 'RESET') {
+    } else if (name === 'RESET') {
       // RESET returns the connection to RESP2 and drops its subscriptions.
       this.currentProtocolVersion = 2;
       for (const names of Object.values(this.subscriptions)) names.clear();
     }
-    pending.settled = true;
-    pending.resolve(value);
+    head.resolve(value);
   }
 
   private handlePush(original: RespValue, core: RespValue): void {
@@ -617,7 +607,6 @@ export class RedisProtocolClient {
       if (complete) {
         this.takePending();
         this.clearPending(pending);
-        pending.settled = true;
         pending.resolve(array(subscription.responses));
       }
     }
@@ -698,10 +687,7 @@ export class RedisProtocolClient {
     let pending: PendingCommand | undefined;
     while ((pending = this.takePending()) !== undefined) {
       this.clearPending(pending);
-      if (!pending.settled) {
-        pending.settled = true;
-        pending.reject(error);
-      }
+      pending.reject(error);
     }
   }
 }
