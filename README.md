@@ -180,6 +180,14 @@ Use `import * as values from 'redis-platform/values'` or
 `values.array([values.bulkString('count'), values.integer(2)])` constructs
 a typed response while keeping names such as `values.map` scoped to RESP.
 
+## Resource cleanup
+
+Use `await using` with `RedisProtocolClient` and `RedisProtocolServer` to call `close()`
+on scope exit.
+
+Declare the server before its clients so clients finish their work before the listener
+closes.
+
 ## Development
 
 Build and check the package from a local checkout.
