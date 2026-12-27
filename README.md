@@ -199,5 +199,15 @@ npm run typecheck
 npm test
 ```
 
+### Check reply alignment
+
+Place an error inside a large pipeline. The fixture verifies that later
+replies still reach the correct requests in order.
+
+```sh
+npm run build
+node --test test/large-pipeline.test.js
+```
+
 [lh-pkg]: https://www.npmjs.com/package/redis-platform
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs
