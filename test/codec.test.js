@@ -10,10 +10,12 @@ import {
   boolean,
   bulkError,
   bulkString,
+  command,
   decodeRespValue,
   decodeRespValues,
   double,
   encodeCommand,
+  encodePipeline,
   encodeRespValue,
   integer,
   map,
@@ -27,6 +29,23 @@ import {
   streamedBulkString,
   verbatimString,
 } from '../dist/index.js';
+
+test('pipelines and command values agree on byte slices, UTF-8, numeric values, and bounds', () => {
+  const bytes = Uint8Array.of(7, 0, 255, 9);
+  const commands = [['SET', 'clé', bytes.subarray(1, 3)], ['INCRBY', 'id', 9007199254740993n], ['ZADD', 'z', 1.25, 'π']];
+  const expected = Buffer.concat(commands.map((args) => encodeCommand(args)));
+  const encoded = encodePipeline(commands, { maxOutputBytes: expected.length, maxAggregateElements: 4 });
+  assert.deepEqual(encoded, expected);
+  assert.deepEqual(decodeRespValues(encoded), commands.map(command));
+  bytes.fill(42);
+  assert.deepEqual(encoded, expected);
+  assert.deepEqual(encodePipeline([]), Buffer.alloc(0));
+  assert.throws(() => encodePipeline([['PING'], []]), TypeError);
+  assert.throws(() => encodePipeline(commands, { maxOutputBytes: expected.length - 1 }), RespProtocolError);
+  assert.throws(() => encodePipeline(commands, { maxAggregateElements: 3 }), RespProtocolError);
+  assert.throws(() => command(['SET', 'k', Infinity]), TypeError);
+  assert.throws(() => encodePipeline([['SET', 'k', NaN]]), TypeError);
+});
 
 test('optionally skips empty lines between commands across chunks', () => {
   const decoder = new RespDecoder({ allowEmptyLines: true });

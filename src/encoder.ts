@@ -1,5 +1,5 @@
 import { hasLineBreak, writeAscii, writeBytes } from './bytes.js';
-import { defaultMaxAggregateElements, encodeSingleCommand, headerBytes, validateAggregateCount, writeHeader } from './command-encoding.js';
+import { CommandBatch, defaultMaxAggregateElements, encodeSingleCommand, headerBytes, validateAggregateCount, writeHeader } from './command-encoding.js';
 import { RespProtocolError } from './errors.js';
 import type {
   RespCommandArgument,
@@ -59,12 +59,10 @@ class OutputCollector {
 
 export function encodeRespValue(value: RespValue, options: RespEncoderOptions = {}): Buffer {
   const maxDepth = options.maxDepth ?? defaultMaxDepth;
-  const maxAggregateElements = options.maxAggregateElements ?? defaultMaxAggregateElements;
-  const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes;
   const protocolVersion = options.protocolVersion ?? 3;
   validateLimit(maxDepth, 'maxDepth', 1);
-  validateLimit(maxAggregateElements, 'maxAggregateElements', 0);
-  validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
+  const maxAggregateElements = aggregateLimit(options);
+  const maxOutputBytes = outputLimit(options);
   validateProtocolVersion(protocolVersion);
 
   // Common standalone replies have an exact size and need no intermediate parts.
@@ -99,12 +97,21 @@ export function encodeCommand(args: readonly RespCommandArgument[], options: Res
   if (args.length === 0) {
     throw new TypeError('A Redis command must contain at least its command name');
   }
-  const maxAggregateElements = options.maxAggregateElements ?? defaultMaxAggregateElements;
-  validateLimit(maxAggregateElements, 'maxAggregateElements', 0);
-  const maxOutputBytes = options.maxOutputBytes ?? defaultMaxOutputBytes;
-  validateLimit(maxOutputBytes, 'maxOutputBytes', 1);
+  const maxAggregateElements = aggregateLimit(options);
+  return encodeSingleCommand(args, outputLimit(options), maxAggregateElements);
+}
 
-  return encodeSingleCommand(args, maxOutputBytes, maxAggregateElements);
+/** Encode a pipeline in one buffer. The byte limit covers all commands together. */
+export function encodePipeline(commands: readonly (readonly RespCommandArgument[])[], options: RespEncoderOptions = {}): Buffer {
+  const maxAggregateElements = aggregateLimit(options);
+  const maxOutputBytes = outputLimit(options);
+
+  const batch = new CommandBatch();
+  for (const args of commands) {
+    if (args.length === 0) throw new TypeError('A Redis command must contain at least its command name');
+    batch.append(args, maxOutputBytes - batch.length, maxAggregateElements);
+  }
+  return batch.encode();
 }
 
 function writeValue(
@@ -349,10 +356,19 @@ function validateProtocolVersion(version: RespProtocolVersion): void {
   }
 }
 
-function validateLimit(value: number, name: string, minimum: number): void {
+function aggregateLimit(options: RespEncoderOptions): number {
+  return validateLimit(options.maxAggregateElements ?? defaultMaxAggregateElements, 'maxAggregateElements', 0);
+}
+
+function outputLimit(options: RespEncoderOptions): number {
+  return validateLimit(options.maxOutputBytes ?? defaultMaxOutputBytes, 'maxOutputBytes', 1);
+}
+
+function validateLimit(value: number, name: string, minimum: number): number {
   if (!Number.isSafeInteger(value) || value < minimum) {
     throw new RangeError(`${name} must be a safe integer of at least ${minimum}`);
   }
+  return value;
 }
 
 function assertNever(value: never): never {

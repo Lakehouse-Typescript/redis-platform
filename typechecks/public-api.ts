@@ -1,4 +1,4 @@
-import { array, attribute, bulkString, integer, push } from '../src/index.js';
+import { array, attribute, bulkString, command, encodePipeline, integer, push } from '../src/index.js';
 import type { RespCommandResponse, RespValue } from '../src/index.js';
 
 const notification = push([bulkString('notice')]);
@@ -8,6 +8,13 @@ const metadataReply: RespCommandResponse = attribute(
   bulkString('value'),
 );
 const attributedNotification: RespValue = attribute([], notification);
+
+const pipeline = [['SET', 9007199254740993n, new Uint8Array([0, 255])], ['INCRBY', 'n', 2]] as const;
+const encoded: Buffer = encodePipeline(pipeline);
+const payload: Buffer = command(pipeline[0]).items[2]!.value;
+
+// @ts-expect-error Redis commands accept scalar arguments and byte arrays.
+encodePipeline([['SET', 'k', { x: 1 }]]);
 
 // @ts-expect-error Pushes use the out-of-band sendPush path.
 const nestedNotification: RespCommandResponse = array([notification]);
@@ -19,3 +26,5 @@ void ordinaryReply;
 void metadataReply;
 void nestedNotification;
 void pushReply;
+void encoded;
+void payload;

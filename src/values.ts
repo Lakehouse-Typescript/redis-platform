@@ -1,3 +1,4 @@
+import { commandItem } from './command-encoding.js';
 import type {
   RespArray,
   RespAttribute,
@@ -5,6 +6,7 @@ import type {
   RespBoolean,
   RespBulkError,
   RespBulkString,
+  RespCommandArgument,
   RespCommandResponse,
   RespDouble,
   RespInteger,
@@ -110,11 +112,9 @@ export function streamedBulkString(chunks: readonly Uint8Array[]): RespStreamedB
   };
 }
 
-export function command(items: readonly RespCommandValue[]): RespArray {
+export function command(items: readonly RespCommandArgument[]): RespArray<RespBulkString> {
   if (items.length === 0) {
     throw new TypeError('A Redis command must contain at least its command name');
   }
-  return { kind: 'array', items: items.map((item) => bulkString(item)) };
+  return { kind: 'array', items: items.map((item) => bulkString(commandItem(item))) };
 }
-
-type RespCommandValue = string | Uint8Array;

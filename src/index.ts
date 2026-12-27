@@ -1,7 +1,7 @@
 export { RespProtocolError, RespUnexpectedEofError } from './errors.js';
 export { RedisCommandError, RedisCommandTimeoutError, RedisServerError } from './errors.js';
 export { RespDecoder, decodeRespValue, decodeRespValues } from './decoder.js';
-export { encodeCommand, encodeRespValue } from './encoder.js';
+export { encodeCommand, encodePipeline, encodeRespValue } from './encoder.js';
 export { RedisProtocolClient } from './client.js';
 export { createRedisProtocolServer, RedisProtocolServer } from './server.js';
 export { noReply } from './types.js';

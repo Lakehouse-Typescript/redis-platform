@@ -13,8 +13,8 @@ export class CommandBatch {
   private readonly ends: number[] = [];
   length = 0;
 
-  append(args: readonly RespCommandArgument[], maxOutputBytes: number): void {
-    validateAggregateCount(args.length, defaultMaxAggregateElements);
+  append(args: readonly RespCommandArgument[], maxOutputBytes: number, maxAggregateElements = defaultMaxAggregateElements): void {
+    validateAggregateCount(args.length, maxAggregateElements);
     this.length += measureCommand(args, maxOutputBytes, this.items, this.itemBytes);
     this.ends.push(this.items.length);
   }
@@ -118,7 +118,7 @@ export function writeHeader(output: Buffer, start: number, prefix: number, count
   return offset;
 }
 
-function commandItem(argument: RespCommandArgument): CommandItem {
+export function commandItem(argument: RespCommandArgument): CommandItem {
   if (typeof argument === 'string' || argument instanceof Uint8Array) {
     return argument;
   }

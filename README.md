@@ -4,7 +4,7 @@ Connect to Redis or build a Redis-compatible server in TypeScript with binary-sa
 
 Node.js 22.15.0+ · [`redis-platform` on npm][lh-pkg] · [Ecosystem][lh-hub]
 
-[Quick start](#codec) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#codec) · [Client](#client) · [Callback server](#callback-server) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
 
 ## Install
 
@@ -12,15 +12,13 @@ Node.js 22.15.0+ · [`redis-platform` on npm][lh-pkg] · [Ecosystem][lh-hub]
 npm install redis-platform
 ```
 
-The package supports Node.js 22.15 and later.
-
 ## Codec
 
 Save this as `codec.mts` and run `node --experimental-strip-types codec.mts`.
-The first chunk ends partway through a bulk string, so the decoder returns
-zero replies. Reuse that decoder for the second chunk. The example then
-prints an encoded `HGETALL profile` request and the field `name` with
-the value `Ada!` from a simulated RESP3 map reply. All data stays in memory.
+This example runs entirely in memory. One decoder combines two chunks of a
+RESP3 map reply. The first call returns zero replies while the bulk string is
+in progress. The second completes it. Look for `name Ada!` after the encoded
+`HGETALL profile` command.
 
 `encodeRespValue()` and `RespDecoder` handle RESP2 and RESP3 simple values, errors, integers, bulk strings, arrays, nulls, maps, attributes, sets, pushes, verbatim strings, doubles, big numbers, and streamed encodings. Decoder and encoder options set frame, buffer, aggregate, depth, and output limits.
 
@@ -41,6 +39,11 @@ if (reply?.kind === 'map') {
   }
 }
 ```
+
+`encodePipeline([['SET', 'id', 9007199254740993n], ['GET', 'id']])` writes multiple
+commands into one buffer. `maxOutputBytes` covers the entire pipeline and
+`maxAggregateElements` applies to each command. `command()`, `encodeCommand()`
+and `encodePipeline()` accept text, byte arrays, finite numbers and bigints.
 
 `decoder.push(chunk, output)` appends decoded values to an array you provide. Values that precede a protocol error remain in that array when `push()` throws.
 
@@ -83,7 +86,7 @@ in reply order, even within a pipeline. If Redis rejects `HELLO`,
 `client.protocolVersion` stays unchanged. Pub/Sub messages still go to
 `onPush` while the client waits for the reply.
 
-Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds; set it to `0` to wait without a connection timer. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
+Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds. Set it to `0` to wait indefinitely. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
 
 Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaults to `0`, and timeout values range from `0` through `2,147,483,647` milliseconds. A command timeout or abort ends the connection so later replies remain aligned with their commands.
 
@@ -92,7 +95,7 @@ Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaul
 If Redis sends a malformed frame, the client delivers all complete replies
 and pushes before that frame, even when they arrive in the same TCP read.
 The client then disconnects and rejects outstanding commands with
-`RespProtocolError`. A pipeline missing any reply rejects as a whole.
+`RespProtocolError`. A pipeline requires every reply to resolve successfully.
 
 `close()` stops accepting commands, waits for outstanding replies, and then closes the connection. After `closeTimeoutMs` (5 seconds by default, `0` to wait indefinitely) it ends the connection and rejects the commands that are still waiting, such as a blocking `BLPOP`. `destroy()` ends the connection immediately.
 
