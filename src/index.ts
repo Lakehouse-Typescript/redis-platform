@@ -61,3 +61,4 @@ export type {
   RespValue,
   RespVerbatimString,
 } from './types.js';
+export { isRedisServerError } from './error-definitions.js';

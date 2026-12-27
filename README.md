@@ -188,6 +188,13 @@ on scope exit.
 Declare the server before its clients so clients finish their work before the listener
 closes.
 
+## Narrow caught errors
+
+Import `isRedisServerError` from `redis-platform` or `redis-platform/errors`.
+`isRedisServerError(error, 'WRONGTYPE')` narrows `error.code` to
+`'WRONGTYPE'`. Pass several values to match any of them, or just `error` to
+match the class.
+
 ## Development
 
 Build and check the package from a local checkout.

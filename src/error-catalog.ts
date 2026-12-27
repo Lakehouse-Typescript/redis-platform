@@ -5,3 +5,4 @@ export {
   RedisServerError,
   RespProtocolError,
 } from './error-definitions.js';
+export { isRedisServerError } from './error-definitions.js';
