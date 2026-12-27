@@ -17,18 +17,25 @@ The package supports Node.js 22.15 and later.
 ## Codec
 
 Save this as `codec.mts` and run `node --experimental-strip-types codec.mts`.
-It prints the encoded HGET command and a decoded RESP3 map. All data stays
-in memory.
+It prints an encoded `HGETALL profile` request and the field `name` with
+the value `Ada!` from a simulated RESP3 map reply. All data stays in memory.
 
 `encodeRespValue()` and `RespDecoder` handle RESP2 and RESP3 simple values, errors, integers, bulk strings, arrays, nulls, maps, attributes, sets, pushes, verbatim strings, doubles, big numbers, and streamed encodings. Decoder and encoder options set frame, buffer, aggregate, depth, and output limits.
 
 ```ts
 import { RespDecoder, encodeCommand } from 'redis-platform';
 
-const request = encodeCommand(['HGET', 'profile', 'name']);
+const request = encodeCommand(['HGETALL', 'profile']);
 const decoder = new RespDecoder({ protocolVersion: 3 });
-const replies = decoder.push(Buffer.from('%1\r\n+name\r\n$4\r\nAda!\r\n'));
-console.log(request, replies);
+const [reply] = decoder.push(Buffer.from('%1\r\n$4\r\nname\r\n$4\r\nAda!\r\n'));
+console.log(request.toString('utf8'));
+if (reply?.kind === 'map') {
+  for (const [field, value] of reply.entries) {
+    if (field.kind === 'bulk-string' && value.kind === 'bulk-string') {
+      console.log(field.value.toString(), value.value.toString());
+    }
+  }
+}
 ```
 
 `decoder.push(chunk, output)` appends decoded values to an array you provide. Values that precede a protocol error remain in that array when `push()` throws.
