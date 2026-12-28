@@ -17,4 +17,4 @@
 - Provide a callback that handles requests from Redis-compatible clients.
 - Build typed replies with the `values` namespace and configure connection limits.
 
-[Codec](README.md#codec) · [Client](README.md#client) · [Callback server](README.md#callback-server) · [Build RESP values](README.md#build-resp-values)
+[Codec](README.md#codec) · [Client](README.md#client) · [Callback server](README.md#callback-server) · [Build RESP values](GUIDE.md#build-resp-values)
