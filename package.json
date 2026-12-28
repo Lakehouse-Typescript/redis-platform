@@ -32,6 +32,8 @@
     "dist/",
     "!dist/**/*.map",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE"
   ],
   "main": "./dist/index.js",

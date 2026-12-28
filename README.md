@@ -2,9 +2,11 @@
 
 Connect to Redis, decode RESP2 and RESP3 streams, or serve custom commands to Redis clients. The Node.js codecs preserve binary payloads as buffers and integer values as `bigint`.
 
-Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
-## Install
+<a id="install"></a>
+
+## Quick start
 
 ```sh
 npm install redis-platform
