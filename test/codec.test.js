@@ -305,3 +305,29 @@ test('streamed bulk chunk limits reject extra headers but allow the terminator',
     assert.throws(() => decoder.finish(), /failed/);
   }
 });
+
+test('split bulk terminators do not retain input buffers between pushes', () => {
+  for (const [wire, suffix, expected] of [
+    ['$1\r\nx', '\n', bulkString('x')],
+    ['!1\r\nx', '\n', bulkError('x')],
+    ['=5\r\ntxt:x', '\n', verbatimString('txt', 'x')],
+    ['$?\r\n;1\r\nx', '\n;0\r\n', streamedBulkString([Buffer.from('x')])],
+  ]) {
+    for (const maxBufferedBytes of [2, 64]) {
+      const decoder = new RespDecoder({ maxBufferedBytes });
+      const input = Buffer.from(wire + '\r');
+      assert.deepEqual(decoder.push(input), []);
+      assert.equal(decoder.bufferedBytes, 1);
+      input.fill(0);
+      assert.deepEqual(decoder.push(Buffer.from(suffix)), [expected]);
+      assert.equal(decoder.bufferedBytes, 0);
+      decoder.finish();
+
+      const malformed = new RespDecoder({ maxBufferedBytes });
+      const invalid = Buffer.from(wire + '!');
+      assert.deepEqual(malformed.push(invalid), []);
+      invalid.fill(0x0d);
+      assert.throws(() => malformed.push(Buffer.from(suffix)), RespProtocolError);
+    }
+  }
+});

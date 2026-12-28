@@ -95,12 +95,13 @@ class ByteQueue {
   private size = 0;
   private activeLine: BufferAccumulator | undefined;
   private lineSawCarriageReturn = false;
+  private terminatorStart: number | undefined;
   totalConsumed = 0;
 
   constructor(private readonly maxBufferedBytes: number, private readonly maxLineBytes: number) {}
 
   get bufferedBytes(): number {
-    return this.size;
+    return this.size + (this.terminatorStart === undefined ? 0 : 1);
   }
 
   get hasPartialLine(): boolean {
@@ -111,7 +112,7 @@ class ByteQueue {
     if (value.length === 0) {
       return;
     }
-    if (value.length > this.maxBufferedBytes - this.size) {
+    if (value.length > this.maxBufferedBytes - this.bufferedBytes) {
       throw new RespProtocolError(`Buffered RESP input exceeds the ${this.maxBufferedBytes}-byte limit`);
     }
     this.chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
@@ -204,51 +205,37 @@ class ByteQueue {
     return line;
   }
 
-  readAvailable(maximumBytes: number): Buffer | undefined {
-    if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 0) {
-      throw new RespProtocolError('Invalid RESP byte count');
+  /** Copy each fragment straight into its final accumulator. */
+  appendAvailable(target: BufferAccumulator, maximumBytes: number): number {
+    const length = Math.min(maximumBytes, this.size);
+    let remaining = length;
+    while (remaining > 0) {
+      const chunk = this.chunks[this.chunkIndex]!;
+      const start = this.firstChunkOffset;
+      const count = Math.min(remaining, chunk.length - start);
+      target.append(chunk, start, start + count);
+      this.advance(chunk, count);
+      remaining -= count;
     }
-    if (this.size === 0 || maximumBytes === 0) {
-      return undefined;
-    }
-    return this.readBytes(Math.min(maximumBytes, this.size));
+    return length;
   }
 
-  readBytes(length: number): Buffer | undefined {
-    if (!Number.isSafeInteger(length) || length < 0) {
-      throw new RespProtocolError('Invalid RESP byte count');
-    }
-    if (this.size < length) {
-      return undefined;
-    }
-    if (length === 0) {
-      return Buffer.alloc(0);
-    }
-    const first = this.chunks[this.chunkIndex];
+  /** A split CRLF must survive the caller reusing the input buffer after push(). */
+  readTerminator(): boolean {
+    const first = this.terminatorStart ?? this.readByte();
     if (first === undefined) {
-      throw new Error('RESP byte queue accounting error');
+      return false;
     }
-    const firstAvailable = first.length - this.firstChunkOffset;
-    if (firstAvailable >= length) {
-      const result = first.subarray(this.firstChunkOffset, this.firstChunkOffset + length);
-      this.consume(length);
-      return result;
+    const second = this.readByte();
+    if (second === undefined) {
+      this.terminatorStart = first;
+      return false;
     }
-
-    const result = Buffer.allocUnsafe(length);
-    let written = 0;
-    while (written < length) {
-      const chunk = this.chunks[this.chunkIndex];
-      if (chunk === undefined) {
-        throw new Error('RESP byte queue accounting error');
-      }
-      const available = chunk.length - this.firstChunkOffset;
-      const count = Math.min(available, length - written);
-      chunk.copy(result, written, this.firstChunkOffset, this.firstChunkOffset + count);
-      written += count;
-      this.consume(count);
+    this.terminatorStart = undefined;
+    if (first !== 0x0d || second !== 0x0a) {
+      throw new RespProtocolError('RESP bulk payload is not followed by CRLF');
     }
-    return result;
+    return true;
   }
 
   readLine(): Buffer | undefined {
@@ -295,23 +282,6 @@ class ByteQueue {
       } else {
         this.activeLine.appendByte(byte);
       }
-    }
-  }
-
-  private consume(length: number): void {
-    if (length < 0 || length > this.size) {
-      throw new Error('RESP byte queue accounting error');
-    }
-    let remaining = length;
-    while (remaining > 0) {
-      const chunk = this.chunks[this.chunkIndex];
-      if (chunk === undefined) {
-        throw new Error('RESP byte queue accounting error');
-      }
-      const available = chunk.length - this.firstChunkOffset;
-      const count = Math.min(available, remaining);
-      this.advance(chunk, count);
-      remaining -= count;
     }
   }
 
@@ -648,23 +618,16 @@ export class RespDecoder {
       throw new Error('RESP bulk parser state error');
     }
     if (pending.phase === 'payload') {
-      const remaining = length - pending.received;
-      const bytes = this.queue.readAvailable(remaining);
-      if (bytes !== undefined) {
-        payload.append(bytes);
-        pending.received += bytes.length;
-      }
+      pending.received += this.queue.appendAvailable(payload, length - pending.received);
       if (pending.received < length) {
         return NEED_MORE;
       }
       pending.phase = 'terminator';
     }
 
-    const terminator = this.queue.readBytes(2);
-    if (terminator === undefined) {
+    if (!this.queue.readTerminator()) {
       return NEED_MORE;
     }
-    assertTerminator(terminator);
     const value = payload.finish();
     this.pending = undefined;
     if (pending.prefix === '$') {
@@ -730,23 +693,16 @@ export class RespDecoder {
       throw new Error('RESP streamed bulk parser state error');
     }
     if (pending.phase === 'payload') {
-      const remaining = length - pending.received;
-      const bytes = this.queue.readAvailable(remaining);
-      if (bytes !== undefined) {
-        payload.append(bytes);
-        pending.received += bytes.length;
-      }
+      pending.received += this.queue.appendAvailable(payload, length - pending.received);
       if (pending.received < length) {
         return NEED_MORE;
       }
       pending.phase = 'terminator';
     }
 
-    const terminator = this.queue.readBytes(2);
-    if (terminator === undefined) {
+    if (!this.queue.readTerminator()) {
       return NEED_MORE;
     }
-    assertTerminator(terminator);
     pending.chunks.push(payload.finish());
     pending.totalBytes += length;
     pending.length = undefined;
@@ -1083,12 +1039,6 @@ function valuesToEntries(values: readonly RespValue[]): RespMapEntry[] {
     entries.push([key, value]);
   }
   return entries;
-}
-
-function assertTerminator(frame: Buffer): void {
-  if (frame[0] !== 0x0d || frame[1] !== 0x0a) {
-    throw new RespProtocolError('RESP bulk payload is not followed by CRLF');
-  }
 }
 
 function resolveLimits(options: RespDecoderOptions): DecoderLimits {
