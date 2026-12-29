@@ -123,7 +123,9 @@ function writeValue(
   depth: number,
   topLevelValue: boolean,
 ): void {
-  if (depth > maxDepth) {
+  // Count a collection when it opens, even when it has no children.
+  if (depth >= maxDepth && (value.kind === 'array' || value.kind === 'set'
+    || value.kind === 'map' || value.kind === 'attribute' || value.kind === 'push')) {
     throw new RespProtocolError(`RESP value exceeds the maximum nesting depth of ${maxDepth}`);
   }
   switch (value.kind) {

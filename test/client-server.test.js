@@ -678,6 +678,30 @@ test('server keeps fallback error replies within the configured output limit', a
   }
 });
 
+test('a reply one collection too deep leaves the rest of the pipeline usable', async () => {
+  let deepest = array([]);
+  for (let level = 1; level < 128; level++) deepest = array([deepest]);
+  const { server, port } = await startServer({
+    execute: ({ name }) => name === 'DEEP' ? deepest : array([deepest]),
+  });
+  try {
+    for (const protocolVersion of [2, 3]) {
+      const client = await RedisProtocolClient.connect({ port, protocolVersion });
+      try {
+        const [valid, invalid, ping] = await client.pipeline([['DEEP'], ['DEEPER'], ['PING']]);
+        assert.deepEqual(valid, deepest);
+        assert.ok(invalid instanceof RedisServerError);
+        assert.deepEqual(ping, simpleString('PONG'));
+        assert.deepEqual(await client.ping('next'), bulkString('next'));
+      } finally {
+        await client.close();
+      }
+    }
+  } finally {
+    await server.close();
+  }
+});
+
 function commandArguments(value) {
   assert.equal(value.kind, 'array');
   return value.items.map((item) => {

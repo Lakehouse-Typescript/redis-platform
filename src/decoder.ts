@@ -49,6 +49,10 @@ class BufferAccumulator {
     return this.used;
   }
 
+  get remaining(): number {
+    return this.maximum - this.used;
+  }
+
   appendByte(value: number): void {
     this.reserve(1);
     this.buffer![this.used] = value;
@@ -108,14 +112,14 @@ class ByteQueue {
     return this.activeLine !== undefined;
   }
 
-  append(value: Uint8Array): void {
+  append(value: Buffer): void {
     if (value.length === 0) {
       return;
     }
     if (value.length > this.maxBufferedBytes - this.bufferedBytes) {
       throw new RespProtocolError(`Buffered RESP input exceeds the ${this.maxBufferedBytes}-byte limit`);
     }
-    this.chunks.push(Buffer.isBuffer(value) ? value : Buffer.from(value));
+    this.chunks.push(value);
     this.size += value.length;
   }
 
@@ -206,9 +210,8 @@ class ByteQueue {
   }
 
   /** Copy each fragment straight into its final accumulator. */
-  appendAvailable(target: BufferAccumulator, maximumBytes: number): number {
-    const length = Math.min(maximumBytes, this.size);
-    let remaining = length;
+  appendAvailable(target: BufferAccumulator): void {
+    let remaining = Math.min(target.remaining, this.size);
     while (remaining > 0) {
       const chunk = this.chunks[this.chunkIndex]!;
       const start = this.firstChunkOffset;
@@ -217,6 +220,13 @@ class ByteQueue {
       this.advance(chunk, count);
       remaining -= count;
     }
+  }
+
+  /** A validated payload can consume the rest of a large input directly, outside the header queue. */
+  appendPayload(target: BufferAccumulator, input: Buffer, offset: number): number {
+    const length = Math.min(target.remaining, input.length - offset);
+    target.append(input, offset, offset + length);
+    this.totalConsumed += length;
     return length;
   }
 
@@ -321,16 +331,12 @@ interface BulkPending {
   readonly kind: 'bulk';
   readonly prefix: '$' | '!' | '=';
   phase: 'length' | 'payload' | 'terminator';
-  length: number | undefined;
-  received: number;
   payload: BufferAccumulator | undefined;
 }
 
 interface StreamedBulkPending {
   readonly kind: 'streamed-bulk';
   phase: 'marker' | 'length' | 'payload' | 'terminator';
-  length: number | undefined;
-  received: number;
   payload: BufferAccumulator | undefined;
   totalBytes: number;
   readonly chunks: Buffer[];
@@ -388,9 +394,16 @@ export class RespDecoder {
       throw new Error('Cannot add data after the RESP decoder has failed');
     }
     try {
-      const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      // The parser owns all partial and completed values before push returns.
+      const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       let offset = 0;
       do {
+        const pending = this.pending;
+        if (input.length - offset > this.limits.maxBufferedBytes &&
+          (pending?.kind === 'bulk' || pending?.kind === 'streamed-bulk') &&
+          pending.phase === 'payload' && pending.payload !== undefined) {
+          offset += this.queue.appendPayload(pending.payload, input, offset);
+        }
         if (offset < input.length) {
           const availableCapacity = this.limits.maxBufferedBytes - this.queue.bufferedBytes;
           if (availableCapacity <= 0) {
@@ -481,8 +494,6 @@ export class RespDecoder {
             kind: 'bulk',
             prefix: '$',
             phase: 'payload',
-            length,
-            received: 0,
             payload: new BufferAccumulator(length),
           };
           return false;
@@ -588,8 +599,6 @@ export class RespDecoder {
         this.pending = {
           kind: 'streamed-bulk',
           phase: 'marker',
-          length: undefined,
-          received: 0,
           payload: undefined,
           totalBytes: 0,
           chunks: [],
@@ -607,19 +616,16 @@ export class RespDecoder {
       }
       this.assertBulkLength(length);
       pending.phase = 'payload';
-      pending.length = length;
-      pending.received = 0;
       pending.payload = new BufferAccumulator(length);
     }
 
-    const length = pending.length;
     const payload = pending.payload;
-    if (length === undefined || payload === undefined) {
+    if (payload === undefined) {
       throw new Error('RESP bulk parser state error');
     }
     if (pending.phase === 'payload') {
-      pending.received += this.queue.appendAvailable(payload, length - pending.received);
-      if (pending.received < length) {
+      this.queue.appendAvailable(payload);
+      if (payload.remaining > 0) {
         return NEED_MORE;
       }
       pending.phase = 'terminator';
@@ -635,7 +641,7 @@ export class RespDecoder {
     } else if (pending.prefix === '!') {
       this.emit({ kind: 'bulk-error', value }, output);
     } else {
-      if (length < 4 || value[3] !== 0x3a) {
+      if (value.length < 4 || value[3] !== 0x3a) {
         throw new RespProtocolError('RESP verbatim strings must contain a three-byte format and colon prefix');
       }
       const formatBytes = value.subarray(0, 3);
@@ -681,20 +687,17 @@ export class RespDecoder {
         throw new RespProtocolError(`RESP streamed bulk string exceeds the ${this.limits.maxBulkStringBytes}-byte limit`);
       }
       this.ensureFrameCanContain(length + 2);
-      pending.length = length;
-      pending.received = 0;
       pending.payload = new BufferAccumulator(length);
       pending.phase = 'payload';
     }
 
-    const length = pending.length;
     const payload = pending.payload;
-    if (length === undefined || payload === undefined) {
+    if (payload === undefined) {
       throw new Error('RESP streamed bulk parser state error');
     }
     if (pending.phase === 'payload') {
-      pending.received += this.queue.appendAvailable(payload, length - pending.received);
-      if (pending.received < length) {
+      this.queue.appendAvailable(payload);
+      if (payload.remaining > 0) {
         return NEED_MORE;
       }
       pending.phase = 'terminator';
@@ -704,9 +707,7 @@ export class RespDecoder {
       return NEED_MORE;
     }
     pending.chunks.push(payload.finish());
-    pending.totalBytes += length;
-    pending.length = undefined;
-    pending.received = 0;
+    pending.totalBytes += payload.length;
     pending.payload = undefined;
     pending.phase = 'marker';
     return NO_VALUE;
@@ -871,8 +872,6 @@ function createPending(prefix: number, stack: readonly AggregateFrame[], protoco
       kind: 'bulk',
       prefix: String.fromCharCode(prefix) as BulkPending['prefix'],
       phase: 'length',
-      length: undefined,
-      received: 0,
       payload: undefined,
     };
   }

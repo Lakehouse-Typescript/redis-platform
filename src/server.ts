@@ -48,7 +48,7 @@ interface MutableSession {
 
 interface ActiveClient {
   readonly socket: Socket;
-  readonly session: MutableSession;
+  session: MutableSession;
   /** The last view given to a callback, reused while the session is unchanged. */
   sessionView: RedisSessionContext | undefined;
   readonly decoder: RespDecoder;
@@ -78,7 +78,12 @@ interface ActiveClient {
   currentAbort: CommandAbort | undefined;
 }
 
-type CommandReply = RespCommandResponse | typeof noReply;
+interface HelloReply {
+  readonly kind: 'hello';
+  readonly session: MutableSession;
+}
+
+type CommandReply = RespCommandResponse | HelloReply | typeof noReply;
 
 interface StartedCommand {
   readonly reply: CommandReply | Promise<CommandReply>;
@@ -611,11 +616,17 @@ export class RedisProtocolServer {
       if (args.length !== 1) {
         return { reply: simpleError('ERR wrong number of arguments for SELECT command') };
       }
-      const database = parseDatabase(args[0]!);
-      if (database === undefined) {
+      const database = parseCommandInteger(args[0]!);
+      if (database === undefined || database < -0x8000_0000n || database > 0x7fff_ffffn) {
+        return { reply: simpleError('ERR value is not an integer or out of range') };
+      }
+      if (this.options.mode === 'cluster' && database !== 0n) {
+        return { reply: simpleError('ERR SELECT is not allowed in cluster mode') };
+      }
+      if (database < 0n) {
         return { reply: simpleError('ERR DB index is out of range') };
       }
-      client.session.database = database;
+      client.session.database = Number(database);
       return { reply: simpleString('OK') };
     }
     if (name === 'CLIENT') {
@@ -635,7 +646,7 @@ export class RedisProtocolServer {
     return { reply: this.options.execute(execution), unchecked: true };
   }
 
-  private async handleHello(client: ActiveClient, args: readonly Buffer[]): Promise<RespCommandResponse> {
+  private async handleHello(client: ActiveClient, args: readonly Buffer[]): Promise<HelloReply | RespSimpleError> {
     const hello = parseHello(args, client.session.protocolVersion);
     if ('kind' in hello) {
       return hello;
@@ -655,14 +666,14 @@ export class RedisProtocolServer {
     } else if (!client.session.authenticated) {
       return simpleError('NOAUTH Authentication required.');
     }
+    const session = { ...client.session, protocolVersion: hello.protocolVersion, authenticated: true };
     if (hello.username !== undefined) {
-      client.session.username = hello.username;
+      session.username = hello.username;
     }
     if (hello.clientName !== undefined) {
-      client.session.clientName = hello.clientName;
+      setClientName(session, hello.clientName);
     }
-    client.session.protocolVersion = hello.protocolVersion;
-    return this.helloReply(client.session);
+    return { kind: 'hello', session };
   }
 
   private async handleAuth(client: ActiveClient, args: readonly Buffer[]): Promise<RespCommandResponse> {
@@ -690,19 +701,14 @@ export class RedisProtocolServer {
       password,
       session: sessionView(client.session),
     };
-    let accepted: boolean;
     try {
-      accepted = await authenticate(request);
+      return await authenticate(request);
     } catch (cause) {
       if (cause instanceof RedisCommandError) throw cause;
       // The peer is not trusted yet, so keep the details for onError.
       this.reportClientError(client, toError(cause));
       throw new RedisCommandError('ERR authentication failed because of an internal error');
     }
-    if (accepted) {
-      client.session.authenticated = true;
-    }
-    return accepted;
   }
 
   private helloReply(session: MutableSession): RespCommandResponse {
@@ -720,48 +726,60 @@ export class RedisProtocolServer {
 
   private handleClientCommand(client: ActiveClient, args: readonly Buffer[]): RespCommandResponse | undefined {
     const [subcommand, ...rest] = args;
-    const name = subcommand === undefined ? undefined : asciiText(subcommand)?.toUpperCase();
+    if (subcommand === undefined) return simpleError('ERR wrong number of arguments for CLIENT command');
+    const name = asciiText(subcommand)?.toUpperCase();
     if (name === 'SETNAME') {
       if (rest.length !== 1) {
         return simpleError('ERR wrong number of arguments for CLIENT SETNAME command');
       }
-      client.session.clientName = rest[0]!.toString('utf8');
+      const clientName = parseClientName(rest[0]!);
+      if (typeof clientName !== 'string') return clientName;
+      setClientName(client.session, clientName);
       return simpleString('OK');
     }
-    if (name === 'GETNAME' && rest.length === 0) {
+    if ((name === 'GETNAME' || name === 'ID') && rest.length !== 0) {
+      return simpleError(`ERR wrong number of arguments for CLIENT ${name} command`);
+    }
+    if (name === 'GETNAME') {
       return client.session.clientName === undefined
         ? nullBulkString()
         : bulkString(client.session.clientName);
     }
-    if (name === 'ID' && rest.length === 0) {
+    if (name === 'ID') {
       return integer(client.session.id);
     }
     return undefined;
   }
 
-  private encodeValue(client: ActiveClient, value: RespValue): Buffer {
-    const response = client.session.protocolVersion === 2
+  private encodeValue(session: MutableSession, value: RespValue): Buffer {
+    const response = session.protocolVersion === 2
       ? toResp2(value, 0, { remainingBulkBytes: this.maxResponseBytes })
       : toResp3(value);
     return encodeRespValue(response, {
-      protocolVersion: client.session.protocolVersion,
+      protocolVersion: session.protocolVersion,
       maxOutputBytes: this.maxResponseBytes,
     });
   }
 
   /** Buffers a command reply. Returns a promise when the caller must wait for the socket. */
-  private writeReply(client: ActiveClient, value: RespValue): Promise<void> | undefined {
+  private writeReply(client: ActiveClient, value: RespValue | HelloReply): Promise<void> | undefined {
     if (client.closed || client.stopping || client.socket.destroyed) {
       return Promise.reject(new Error('Client socket is closed'));
     }
     let encoded: Buffer;
     try {
-      encoded = this.encodeValue(client, value);
+      if (value.kind === 'hello') {
+        // A failed handshake must leave both peers on the previous protocol.
+        encoded = this.encodeValue(value.session, this.helloReply(value.session));
+        client.session = value.session;
+      } else {
+        encoded = this.encodeValue(client.session, value);
+      }
     } catch (cause) {
       this.reportClientError(client, toError(cause));
       const detail = 'ERR invalid command response';
       const message = detail.length + 3 <= this.maxResponseBytes ? detail : 'ERR';
-      encoded = this.encodeValue(client, simpleError(message));
+      encoded = this.encodeValue(client.session, simpleError(message));
     }
     client.replyBuffers.push(encoded);
     client.replyBytes += encoded.length;
@@ -777,7 +795,7 @@ export class RedisProtocolServer {
     }
     let encoded: Buffer;
     try {
-      encoded = this.encodeValue(client, value);
+      encoded = this.encodeValue(client.session, value);
     } catch (cause) {
       const error = toError(cause);
       this.reportClientError(client, error);
@@ -923,11 +941,11 @@ function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion
   if (args.length === 0) {
     return { protocolVersion: currentVersion };
   }
-  const versionText = asciiText(args[0]!);
-  if (versionText === undefined || !/^-?[0-9]+$/.test(versionText)) {
+  const version = parseCommandInteger(args[0]!);
+  if (version === undefined) {
     return simpleError('ERR Protocol version is not an integer or out of range');
   }
-  if (versionText !== '2' && versionText !== '3') {
+  if (version !== 2n && version !== 3n) {
     return simpleError('NOPROTO unsupported protocol version');
   }
   let username: string | undefined;
@@ -942,28 +960,44 @@ function parseHello(args: readonly Buffer[], currentVersion: RespProtocolVersion
       index += 3;
       continue;
     }
-    if (token === 'SETNAME' && clientName === undefined && index + 1 < args.length) {
-      clientName = args[index + 1]!.toString('utf8');
+    if (token === 'SETNAME' && index + 1 < args.length) {
+      const parsed = parseClientName(args[index + 1]!);
+      if (typeof parsed !== 'string') return parsed;
+      clientName = parsed;
       index += 2;
       continue;
     }
     return simpleError('ERR syntax error');
   }
   return {
-    protocolVersion: Number(versionText) as RespProtocolVersion,
+    protocolVersion: version === 2n ? 2 : 3,
     ...(username === undefined ? {} : { username }),
     ...(password === undefined ? {} : { password }),
     ...(clientName === undefined ? {} : { clientName }),
   };
 }
 
-function parseDatabase(value: Buffer): number | undefined {
-  const text = asciiText(value);
-  if (text === undefined || !/^[0-9]+$/.test(text)) {
-    return undefined;
+/** Redis command arguments use canonical decimal text, stricter than RESP integers. */
+function parseCommandInteger(value: Buffer): bigint | undefined {
+  if (value.length > 20) return undefined;
+  const text = value.toString('latin1');
+  if (!/^(?:0|-?[1-9][0-9]*)$/.test(text)) return undefined;
+  const number = BigInt(text);
+  return BigInt.asIntN(64, number) === number ? number : undefined;
+}
+
+function parseClientName(value: Buffer): string | RespSimpleError {
+  for (const byte of value) {
+    if (byte < 0x21 || byte > 0x7e) {
+      return simpleError('ERR Client names cannot contain spaces, newlines or special characters.');
+    }
   }
-  const database = Number(text);
-  return Number.isSafeInteger(database) && database <= 0x7fff_ffff ? database : undefined;
+  return value.toString('latin1');
+}
+
+function setClientName(session: MutableSession, name: string): void {
+  if (name.length === 0) delete session.clientName;
+  else session.clientName = name;
 }
 
 function commandName(value: Buffer): string | undefined {

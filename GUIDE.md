@@ -52,6 +52,10 @@ in reply order, even within a pipeline. If Redis rejects `HELLO`,
 `client.protocolVersion` stays unchanged. Pub/Sub messages still go to
 `onPush` while the client waits for the reply.
 
+`client.serverInfo` holds the most recent successful `HELLO` reply, including
+protocol switches inside a pipeline. A successful `RESET` clears this value
+and returns the connection to RESP2.
+
 Pass `username` and `password` for ACL authentication, `database` for initial database selection, and `tls: true` or Node.js TLS connection options for a secure connection. TLS connections send `host` as the server name (SNI) unless it is an IP address or the TLS options set `servername`. `connectionTimeoutMs` defaults to 10 seconds. Set it to `0` to wait indefinitely. `onPush` and `client.onPush()` receive RESP3 push values and RESP2 Pub/Sub messages.
 
 Each command accepts `signal` and `timeoutMs` options. `commandTimeoutMs` defaults to `0`, and timeout values range from `0` through `2,147,483,647` milliseconds. A command timeout or abort ends the connection so later replies remain aligned with their commands.
@@ -121,6 +125,13 @@ await server.listen();
 The `authenticate` callback receives the username, password bytes, and session context. `onConnect`, `onClose`, and `onError` provide lifecycle hooks; `server.close()` waits for asynchronous `onClose` hooks to finish. The server handles one command at a time per connection and preserves response order while pipelined commands are processed. Malformed input receives a protocol error reply after the commands before it complete, and the server then closes that connection.
 
 Throw `RedisCommandError` from `execute` or `authenticate` to send its message as the error reply. Any other error is passed to `onError`: `execute` errors are also sent to the client as `ERR <message>`, while `authenticate` errors are replaced with a generic reply.
+
+Use visible ASCII characters from `!` through `~` for a connection name.
+Pass an empty string to [`CLIENT SETNAME`](https://redis.io/docs/latest/commands/client-setname/)
+or `HELLO 3 SETNAME` to clear it. `CLIENT GETNAME` then returns a null reply.
+For [`SELECT`](https://redis.io/docs/latest/commands/select/), use a decimal
+database index such as `0` or `12`. Cluster mode uses database zero.
+Each callback sees the state established by preceding successful commands.
 
 For commands such as `SUBSCRIBE` that acknowledge through push messages, send each acknowledgement with `sendPush()` and return `noReply` from `execute`. The connection remains available for subsequent commands. Applications manage subscription state and remove it in `onClose`.
 

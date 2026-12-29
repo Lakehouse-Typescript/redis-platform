@@ -229,6 +229,33 @@ test('encoder rejects protocol and value violations', () => {
   assert.throws(() => encodeCommand(['PING', 'PONG'], { maxAggregateElements: 1 }), RespProtocolError);
 });
 
+test('encoder and decoder count every aggregate level, including empty collections', () => {
+  for (const streamed of [false, true]) {
+    for (const empty of [array([], streamed), map([], streamed), set([], streamed)]) {
+      for (const nested of [
+        array([empty], streamed), set([empty], streamed), map([[simpleString('key'), empty]], streamed),
+        attribute([], empty), push([simpleString('notice'), empty]),
+      ]) {
+        const wire = encodeRespValue(nested, { maxDepth: 2 });
+        assert.deepEqual(decodeRespValue(wire, { maxDepth: 2 }), nested);
+        assert.throws(() => encodeRespValue(nested, { maxDepth: 1 }), RespProtocolError);
+        assert.throws(() => decodeRespValue(wire, { maxDepth: 1 }), RespProtocolError);
+      }
+    }
+  }
+  const resp2 = { protocolVersion: 2, maxDepth: 1 };
+  const scalars = array([integer(1), nullArray(), nullBulkString()]);
+  assert.deepEqual(decodeRespValue(encodeRespValue(scalars, resp2), resp2), scalars);
+  assert.throws(() => encodeRespValue(array([array([])]), resp2), RespProtocolError);
+  for (const item of [attribute([], integer(1)), push([simpleString('notice')])]) {
+    const wrapped = attribute([], item);
+    const wire = encodeRespValue(wrapped, { maxDepth: 2 });
+    assert.deepEqual(decodeRespValue(wire, { maxDepth: 2 }), wrapped);
+    assert.throws(() => encodeRespValue(wrapped, { maxDepth: 1 }), RespProtocolError);
+    assert.throws(() => decodeRespValue(wire, { maxDepth: 1 }), RespProtocolError);
+  }
+});
+
 test('decoder keeps values that precede a protocol error', () => {
   const output = [];
   const decoder = new RespDecoder();

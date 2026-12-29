@@ -1,6 +1,6 @@
-# Redis Platform — TypeScript client, RESP codecs and server
+# Redis Platform
 
-Connect to Redis, decode RESP2 and RESP3 streams, or serve custom commands to Redis clients. The Node.js codecs preserve binary payloads as buffers and integer values as `bigint`.
+Connect to Redis from Node.js, handle incoming commands in your own server or use the RESP2 and RESP3 codecs on their own. The codecs preserve binary data as buffers and integers as `bigint`.
 
 Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
@@ -8,13 +8,15 @@ Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-
 
 ## Quick start
 
+A Redis reply can arrive in pieces. Here you’ll split a RESP3 map in the middle of a value and decode it entirely in memory.
+
 ```sh
 npm install redis-platform
 ```
 
 ## Codec
 
-Save this as `codec.mts` and run `node --experimental-strip-types codec.mts`. The example reads one RESP3 map in two chunks, entirely in memory.
+Save this as `codec.mts` and run `node --experimental-strip-types codec.mts`.
 
 ```ts
 import { RespDecoder, encodeCommand } from 'redis-platform';
@@ -34,7 +36,7 @@ if (reply?.kind === 'map') {
 }
 ```
 
-The decoder buffers the first chunk and returns the complete map after the second. Look for `name Ada!` after the encoded `HGETALL profile` command.
+The first chunk ends at `Ad`, so the decoder has zero complete replies. The second adds `a!` and finishes the map. After the encoded `HGETALL profile` command, you’ll see `name Ada!`.
 
 ## Client
 

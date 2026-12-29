@@ -97,6 +97,7 @@ for (const protocolVersion of [2, 3]) {
       await client.sendCommand(['SUBSCRIBE', 'a']);
       await client.sendCommand(['RESET']);
       assert.equal(client.protocolVersion, 2);
+      assert.equal(client.serverInfo, undefined);
       assert.equal((await client.sendCommand(['UNSUBSCRIBE'])).items.length, 1);
       assert.deepEqual(await client.ping(), simpleString('PONG'));
     } finally {

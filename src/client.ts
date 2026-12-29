@@ -353,7 +353,6 @@ export class RedisProtocolClient {
         if (negotiatedVersion !== version) {
           throw new RespProtocolError(`Redis HELLO negotiated RESP${negotiatedVersion} after RESP${version} was requested`);
         }
-        this.helloResponse = response;
         await this.selectDatabase();
         return;
       } catch (cause) {
@@ -606,9 +605,11 @@ export class RedisProtocolClient {
     }
     if (name === 'HELLO') {
       this.currentProtocolVersion = replyVersion;
+      this.helloResponse = value;
     } else if (name === 'RESET') {
       // RESET returns the connection to RESP2 and drops its subscriptions.
       this.currentProtocolVersion = 2;
+      this.helloResponse = undefined;
       for (const names of Object.values(this.subscriptions)) names.clear();
     }
     head.resolve(value);
