@@ -69,6 +69,24 @@ The client then disconnects and rejects outstanding commands with
 
 `close()` stops accepting commands, waits for outstanding replies, and then closes the connection. After `closeTimeoutMs` (5 seconds by default, `0` to wait indefinitely) it ends the connection and rejects the commands that are still waiting, such as a blocking `BLPOP`. `destroy()` ends the connection immediately.
 
+### Read keys and hash fields as bytes
+
+Use `mGetBuffers(keys)` for string keys and `hmGetBuffers(key, fields)` for
+fields in one hash. Each call sends a single command for a nonempty list.
+An empty list returns `[]` locally. Both methods accept command options such
+as `timeoutMs` and `signal` as their final argument.
+
+```ts
+const sku = 9007199254740993n;
+await client.sendCommand(['HSET', 'stock', sku, Buffer.of(0, 255), 'note', '']);
+const values = await client.hmGetBuffers('stock', [sku, 'missing', 'note', sku]);
+// [<Buffer 00 ff>, null, <Buffer >, <Buffer 00 ff>]
+```
+
+RESP2 and RESP3 preserve request order and duplicate positions. A missing
+value is `null` and a stored empty value is a zero-length `Buffer`.
+Use `sendCommand()` for the complete RESP reply including attributes.
+
 ### Recover a mutation after a timeout
 
 A timeout tells you when the client stopped waiting. The server may already

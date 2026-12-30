@@ -314,6 +314,24 @@ export class RedisProtocolClient {
     });
   }
 
+  /** One MGET, preserving key order and duplicates. Missing values are null. */
+  async mGetBuffers(keys: readonly RespCommandArgument[], options: RedisCommandOptions = {}): Promise<(Buffer | null)[]> {
+    const count = keys.length;
+    if (count === 0) { return []; }
+    return readBuffers('MGET', count, await this.sendCommand(['MGET', ...keys], options));
+  }
+
+  /** One HMGET, preserving field order and duplicates. Missing values are null. */
+  async hmGetBuffers(
+    key: RespCommandArgument,
+    fields: readonly RespCommandArgument[],
+    options: RedisCommandOptions = {},
+  ): Promise<(Buffer | null)[]> {
+    const count = fields.length;
+    if (count === 0) { return []; }
+    return readBuffers('HMGET', count, await this.sendCommand(['HMGET', key, ...fields], options));
+  }
+
   ping(payload?: RespCommandArgument, options: RedisCommandOptions = {}): Promise<RespValue> {
     return payload === undefined
       ? this.sendCommand(['PING'], options)
@@ -934,6 +952,23 @@ function unwrapAttributes(value: RespValue): RespValue {
     current = current.value;
   }
   return current;
+}
+
+function readBuffers(command: string, count: number, reply: RespValue): (Buffer | null)[] {
+  const core = unwrapAttributes(reply);
+  if (core.kind !== 'array' || core.items.length !== count) {
+    throw new RespProtocolError(`Expected ${command} to return an array of ${count} values`);
+  }
+  return core.items.map((item, i) => {
+    const value = unwrapAttributes(item);
+    switch (value.kind) {
+      case 'bulk-string': return value.value;
+      case 'streamed-bulk-string': return Buffer.concat(value.chunks);
+      case 'null':
+      case 'null-bulk-string': return null;
+      default: throw new RespProtocolError(`Expected a bulk string or null at ${command} index ${i}, got ${value.kind}`);
+    }
+  });
 }
 
 function createServerError(response: Buffer): RedisServerError {

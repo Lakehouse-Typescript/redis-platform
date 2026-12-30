@@ -1,5 +1,5 @@
 import { array, attribute, bulkString, command, encodePipeline, integer, push } from '../src/index.js';
-import type { RespCommandResponse, RespValue } from '../src/index.js';
+import type { RedisProtocolClient, RespCommandResponse, RespValue } from '../src/index.js';
 
 const notification = push([bulkString('notice')]);
 const ordinaryReply: RespCommandResponse = array([bulkString('ok')]);
@@ -28,3 +28,11 @@ void nestedNotification;
 void pushReply;
 void encoded;
 void payload;
+
+function readFields(client: RedisProtocolClient): Promise<(Buffer | null)[]> {
+  const fields = [9007199254740993n, Buffer.of(0), 'name'] as const;
+  const keys: Promise<(Buffer | null)[]> = client.mGetBuffers(fields, { timeoutMs: 500 });
+  void keys;
+  return client.hmGetBuffers('stock', fields, { signal: new AbortController().signal });
+}
+void readFields;

@@ -165,6 +165,18 @@ class ByteQueue {
     return negative ? -value : value;
   }
 
+  /** A complete null marker needs neither a pending parser nor a copy of its line. */
+  readNullSuffix(bulk: boolean): boolean {
+    const chunk = this.chunks[this.chunkIndex];
+    if (chunk === undefined) { return false; }
+    const start = this.firstChunkOffset;
+    const end = bulk ? start + 2 : start;
+    if (end + 2 > chunk.length || chunk[end] !== 0x0d || chunk[end + 1] !== 0x0a) { return false; }
+    if (bulk && (this.maxLineBytes < 2 || chunk[start] !== 0x2d || chunk[start + 1] !== 0x31)) { return false; }
+    this.advance(chunk, end + 2 - start);
+    return true;
+  }
+
   /** Copies a bulk payload when it and its CRLF are complete in the current chunk. */
   readCompletePayload(length: number): Buffer | undefined {
     const chunk = this.chunks[this.chunkIndex];
@@ -485,7 +497,9 @@ export class RespDecoder {
       case 0x24: {
         const length = this.queue.readDecimal(false);
         if (length === undefined) {
-          return false;
+          if (!this.queue.readNullSuffix(true)) { return false; }
+          this.emit({ kind: 'null-bulk-string' }, output);
+          return true;
         }
         this.assertBulkLength(length);
         const value = this.queue.readCompletePayload(length);
@@ -499,6 +513,11 @@ export class RespDecoder {
           return false;
         }
         this.emit({ kind: 'bulk-string', value }, output);
+        return true;
+      }
+      case 0x5f: {
+        if (this.protocolVersion !== 3 || !this.queue.readNullSuffix(false)) { return false; }
+        this.emit({ kind: 'null' }, output);
         return true;
       }
       case 0x2a: {
