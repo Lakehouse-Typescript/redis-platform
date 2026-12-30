@@ -2,7 +2,7 @@
 
 Connect to Redis from Node.js, handle incoming commands in your own server or use the RESP2 and RESP3 codecs on their own. The codecs preserve binary data as buffers and integers as `bigint`.
 
-Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Quick start](#quick-start) · [Next step](#cache-a-database-row) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 <a id="install"></a>
 
@@ -45,3 +45,7 @@ Use [RedisProtocolClient](https://github.com/Lakehouse-Typescript/redis-platform
 ## Callback server
 
 The [server example](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md#callback-server) shows how to handle commands and [build typed replies](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md#build-resp-values) for existing Redis clients.
+
+## Cache a database row
+
+The [MySQL and Redis example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/independent-packages.md#cache-database-rows) passes a row through a pipeline and reads it back. Compare the binary field byte for byte and the unsigned ID digit for digit.
