@@ -1,6 +1,8 @@
 # Redis Platform — RESP and connection guide
 
-[Project and setup](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
+
+[Encode and decode commands](#encode-and-decode-commands) · [Client](#client) · [Callback server](#callback-server) · [Connection options and capacity](#connection-options-and-capacity) · [Handle fragmented replies](#handle-fragmented-replies) · [Build RESP values](#build-resp-values) · [Resource cleanup](#resource-cleanup) · [Check error types](#check-error-types) · [Development](#development)
 
 ## Encode and decode commands
 
