@@ -29,6 +29,9 @@ const maxJoinedWriteBytes = 64 * 1024;
 
 type RedisSocket = Socket | TLSSocket;
 
+/** Each requested command, key or field contributes one reply in the same position. */
+type Replies<Items extends readonly unknown[], Value> = { -readonly [Index in keyof Items]: Value };
+
 type SubscriptionScope = 'channel' | 'pattern' | 'shard';
 
 const subscriptionAcks = {
@@ -244,6 +247,10 @@ export class RedisProtocolClient {
     });
   }
 
+  pipeline<const Commands extends readonly (readonly RespCommandArgument[])[]>(
+    commands: Commands,
+    options?: RedisCommandOptions,
+  ): Promise<Replies<Commands, RespValue | RedisServerError>>;
   pipeline(
     commands: readonly (readonly RespCommandArgument[])[],
     options: RedisCommandOptions = {},
@@ -315,6 +322,10 @@ export class RedisProtocolClient {
   }
 
   /** One MGET, preserving key order and duplicates. Missing values are null. */
+  mGetBuffers<const Keys extends readonly RespCommandArgument[]>(
+    keys: Keys,
+    options?: RedisCommandOptions,
+  ): Promise<Replies<Keys, Buffer | null>>;
   async mGetBuffers(keys: readonly RespCommandArgument[], options: RedisCommandOptions = {}): Promise<(Buffer | null)[]> {
     const count = keys.length;
     if (count === 0) { return []; }
@@ -322,6 +333,11 @@ export class RedisProtocolClient {
   }
 
   /** One HMGET, preserving field order and duplicates. Missing values are null. */
+  hmGetBuffers<const Fields extends readonly RespCommandArgument[]>(
+    key: RespCommandArgument,
+    fields: Fields,
+    options?: RedisCommandOptions,
+  ): Promise<Replies<Fields, Buffer | null>>;
   async hmGetBuffers(
     key: RespCommandArgument,
     fields: readonly RespCommandArgument[],

@@ -11,7 +11,9 @@ const attributedNotification: RespValue = attribute([], notification);
 
 const pipeline = [['SET', 9007199254740993n, new Uint8Array([0, 255])], ['INCRBY', 'n', 2]] as const;
 const encoded: Buffer = encodePipeline(pipeline);
-const payload: Buffer = command(pipeline[0]).items[2]!.value;
+const payload: Buffer = command(pipeline[0]).items[2].value;
+// @ts-expect-error The command contains three arguments.
+void command(pipeline[0]).items[3];
 
 // @ts-expect-error Redis commands accept scalar arguments and byte arrays.
 encodePipeline([['SET', 'k', { x: 1 }]]);
@@ -36,3 +38,17 @@ function readFields(client: RedisProtocolClient): Promise<(Buffer | null)[]> {
   return client.hmGetBuffers('stock', fields, { signal: new AbortController().signal });
 }
 void readFields;
+
+async function orderedReplies(client: RedisProtocolClient, dynamic: string[]) {
+  const keys = await client.mGetBuffers(['a', 'b', 'a']);
+  const last: Buffer | null = keys[2];
+  const fields: [Buffer | null, Buffer | null] = await client.hmGetBuffers('k', ['a', 'b']);
+  const empty: [] = await client.mGetBuffers([]);
+  const replies = await client.pipeline(pipeline);
+  const count: 2 = replies.length;
+  const values: (Buffer | null)[] = await client.mGetBuffers(dynamic);
+  // @ts-expect-error One reply per command.
+  void replies[2];
+  return { last, fields, empty, count, values };
+}
+void orderedReplies;

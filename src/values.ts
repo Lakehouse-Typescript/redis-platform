@@ -112,6 +112,11 @@ export function streamedBulkString(chunks: readonly Uint8Array[]): RespStreamedB
   };
 }
 
+export function command<const Items extends readonly RespCommandArgument[]>(
+  items: Items,
+): Omit<RespArray<RespBulkString>, 'items'> & {
+  readonly items: { readonly [Index in keyof Items]: RespBulkString };
+};
 export function command(items: readonly RespCommandArgument[]): RespArray<RespBulkString> {
   if (items.length === 0) {
     throw new TypeError('A Redis command must contain at least its command name');
