@@ -1,6 +1,6 @@
 # Redis Platform
 
-Connect to Redis from Node.js, handle incoming commands in your own server or use the RESP2 and RESP3 codecs on their own. The codecs preserve binary data as buffers and integers as `bigint`.
+Connect to Redis from Node.js, handle incoming commands in your own server or use the RESP2 and RESP3 codecs on their own. When you run a server, your command handler owns the data and controls persistence, expiration and eviction. The codecs preserve binary data as buffers and integers as `bigint`.
 
 Node.js 22.15+ · [`redis-platform` on npm](https://www.npmjs.com/package/redis-platform) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#cache-a-database-row) · [Features](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/FEATURES.md) · [RESP and connection guide](https://github.com/Lakehouse-Typescript/redis-platform/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 

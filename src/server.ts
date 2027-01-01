@@ -1,5 +1,6 @@
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { createServer as createTlsServer } from 'node:tls';
+import pkg from '../package.json' with { type: 'json' };
 import { RedisCommandError, RespProtocolError, RespUnexpectedEofError } from './errors.js';
 import { hasLineBreak, isAscii } from './bytes.js';
 import { RespDecoder } from './decoder.js';
@@ -714,7 +715,7 @@ export class RedisProtocolServer {
   private helloReply(session: MutableSession): RespCommandResponse {
     const entries: RespMapEntry<RespCommandResponse, RespCommandResponse>[] = [
       [bulkString('server'), bulkString(this.options.serverName ?? 'redis')],
-      [bulkString('version'), bulkString(this.options.serverVersion ?? '0.2.0')],
+      [bulkString('version'), bulkString(this.options.serverVersion ?? pkg.version)],
       [bulkString('proto'), integer(session.protocolVersion)],
       [bulkString('id'), integer(session.id)],
       [bulkString('mode'), bulkString(this.options.mode ?? 'standalone')],

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createConnection } from 'node:net';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import pkg from '../package.json' with { type: 'json' };
 import {
   RedisCommandError, RedisProtocolServer, RespDecoder, bulkString, encodeCommand, push, simpleError, simpleString,
 } from '../dist/index.js';
@@ -149,6 +150,21 @@ test('queued input is bounded by bytes while a command runs', { timeout: 20_000 
     await server.close();
   }
   assert.throws(() => new RedisProtocolServer({ maxQueuedBytes: 0, execute: () => simpleString('OK') }), RangeError);
+});
+
+test('HELLO uses the installed package version or the configured compatibility version', async () => {
+  for (const options of [{}, { serverVersion: '7.4.1' }]) {
+    const { server, port } = await startServer(options);
+    const socket = await connect(port);
+    try {
+      const version = options.serverVersion ?? pkg.version;
+      socket.end(encodeCommand(['HELLO', '3']));
+      assert.ok((await readAll(socket)).includes(`$7\r\nversion\r\n$${version.length}\r\n${version}\r\n`));
+    } finally {
+      socket.destroy();
+      await server.close();
+    }
+  }
 });
 
 test('HELLO distinguishes unsupported and invalid versions', { timeout: 10_000 }, async () => {
