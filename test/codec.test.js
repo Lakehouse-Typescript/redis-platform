@@ -358,3 +358,28 @@ test('split bulk terminators do not retain input buffers between pushes', () => 
     }
   }
 });
+
+test('command encoders reject argument count changes across header widths', () => {
+  for (const encode of [encodeCommand, (args) => encodePipeline([args])]) {
+    for (const grow of [false, true]) {
+      const args = ['MGET', ...Array(grow ? 8 : 9).fill('a')];
+      Object.defineProperty(args, 1, {
+        get() {
+          if (grow) args.push('b');
+          else args.pop();
+          return 'a';
+        },
+      });
+      assert.throws(() => encode(args), /argument count changed/);
+    }
+  }
+});
+
+test('bulk headers use exact decimal lengths at digit boundaries', () => {
+  for (const size of [9, 10, 11, 99, 100, 101, 999, 1000]) {
+    const payload = 'x'.repeat(size);
+    const frame = Buffer.from(`$${size}\r\n${payload}\r\n`);
+    assert.deepEqual(encodeRespValue(bulkString(payload)), frame);
+    assert.deepEqual(encodeCommand([payload]), Buffer.concat([Buffer.from('*1\r\n'), frame]));
+  }
+});

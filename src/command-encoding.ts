@@ -55,7 +55,9 @@ function measureCommand(
   itemBytes: number[],
   index = items.length,
 ): number {
-  let length = headerBytes(args.length);
+  const count = args.length;
+  const expectedEnd = index + count;
+  let length = headerBytes(count);
   assertCommandFits(length, maxOutputBytes);
   for (const argument of args) {
     const item = commandItem(argument);
@@ -64,6 +66,9 @@ function measureCommand(
     assertCommandFits(length, maxOutputBytes);
     items[index] = item;
     itemBytes[index++] = payloadBytes;
+  }
+  if (index !== expectedEnd) {
+    throw new TypeError('Redis command argument count changed during encoding');
   }
   return length;
 }
@@ -102,7 +107,7 @@ export function validateAggregateCount(count: number, maximum: number): void {
 }
 
 export function headerBytes(count: number): number {
-  return (count < 10 ? 1 : count < 100 ? 2 : String(count).length) + 3;
+  return (count < 10 ? 1 : count < 100 ? 2 : count < 1000 ? 3 : String(count).length) + 3;
 }
 
 export function writeHeader(output: Buffer, start: number, prefix: number, count: number): number {
@@ -110,6 +115,12 @@ export function writeHeader(output: Buffer, start: number, prefix: number, count
   output[offset++] = prefix;
   if (count < 10) {
     output[offset++] = 0x30 + count;
+  } else if (count < 1000) {
+    if (count >= 100) {
+      output[offset++] = 0x30 + Math.trunc(count / 100);
+    }
+    output[offset++] = 0x30 + Math.trunc(count / 10) % 10;
+    output[offset++] = 0x30 + count % 10;
   } else {
     offset = writeAscii(output, offset, String(count));
   }
